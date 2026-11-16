@@ -1,0 +1,24 @@
+{
+  "name": "pedidos360-kafka",
+  "version": "1.0.0",
+  "description": "DSY1107 EA3/EA4 - Kafka aplicado a Pedidos360 (generador, consumidores report/audit, admin y DLT por consumidor)",
+  "private": true,
+  "scripts": {
+    "up": "docker compose up -d",
+    "down": "docker compose down",
+    "up:cluster": "docker compose -f docker-compose.cluster.yml up -d",
+    "down:cluster": "docker compose -f docker-compose.cluster.yml down",
+    "setup": "node admin/setup.js",
+    "topics": "node admin/setup.js",
+    "admin": "node admin/server.js",
+    "generar": "node bridge/generar.js",
+    "producer": "node bridge/producer.js",
+    "report": "node report/consumer.js",
+    "audit": "node audit/consumer.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "kafkajs": "^2.2.4"
+  }
+}

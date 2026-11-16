@@ -1,0 +1,34 @@
+# Dependencias y builds
+node_modules/
+dist/
+dist-ssr/
+
+# Logs
+*.log
+logs/
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Entornos
+.env
+.env.*
+!.env.example
+*.local
+
+# Base de datos local (se regenera al iniciar; no versionar)
+local-backend/data/*.db
+local-backend/data/*.db-shm
+local-backend/data/*.db-wal
+
+# SO / editores
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+.idea
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

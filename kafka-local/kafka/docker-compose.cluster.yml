@@ -1,0 +1,72 @@
+# Clúster de 3 brokers (caso de replicación: líder, réplicas, ISR, caída de un broker)
+#   docker compose -f docker-compose.cluster.yml up -d      (o: npm run up:cluster)
+#   REPLICATION_FACTOR=3 npm run setup                      (crea los tópicos con 3 réplicas)
+#   KAFKA_BROKERS=localhost:9092,localhost:9093,localhost:9094 npm run report
+#   docker stop p360-kafka-2                                (simula la caída de un broker)
+#
+# Con RF=3 y min.insync.replicas=2, acks=all sigue escribiendo aunque caiga UN broker.
+# Consume bastante memoria: levántalo solo para este caso y bájalo después
+# (docker compose -f docker-compose.cluster.yml down -v).
+#
+# Puertos: 9092 / 9093 / 9094 (tu código Node) y 29092 (red Docker, un hostname por broker).
+name: p360-cluster
+
+x-kafka: &kafka
+  image: confluentinc/cp-kafka:7.5.0
+  depends_on: [zookeeper]
+  environment: &kafka-env
+    KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+    KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+    KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+    KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+    KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+    KAFKA_MIN_INSYNC_REPLICAS: 2
+    KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+    KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    KAFKA_HEAP_OPTS: -Xms192m -Xmx384m
+
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: p360-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      KAFKA_HEAP_OPTS: -Xms128m -Xmx256m
+
+  kafka-1:
+    <<: *kafka
+    container_name: p360-kafka-1
+    ports: ['9092:9092']
+    environment:
+      <<: *kafka-env
+      KAFKA_BROKER_ID: 1
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://p360-kafka-1:29092,PLAINTEXT_HOST://localhost:9092
+
+  kafka-2:
+    <<: *kafka
+    container_name: p360-kafka-2
+    ports: ['9093:9093']
+    environment:
+      <<: *kafka-env
+      KAFKA_BROKER_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://p360-kafka-2:29092,PLAINTEXT_HOST://localhost:9093
+
+  kafka-3:
+    <<: *kafka
+    container_name: p360-kafka-3
+    ports: ['9094:9094']
+    environment:
+      <<: *kafka-env
+      KAFKA_BROKER_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://p360-kafka-3:29092,PLAINTEXT_HOST://localhost:9094
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: p360-kafka-ui
+    depends_on: [kafka-1, kafka-2, kafka-3]
+    ports: ['8080:8080']
+    environment:
+      KAFKA_CLUSTERS_0_NAME: cluster-3-brokers
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: p360-kafka-1:29092,p360-kafka-2:29092,p360-kafka-3:29092
