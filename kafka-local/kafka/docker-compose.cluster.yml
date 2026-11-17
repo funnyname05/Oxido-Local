@@ -25,6 +25,8 @@ x-kafka: &kafka
     KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
     KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
     KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    # Revisa la retención cada 10 s (por defecto 5 min): útil para la demo de retención.
+    KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: 10000
     KAFKA_HEAP_OPTS: -Xms192m -Xmx384m
 
 services:

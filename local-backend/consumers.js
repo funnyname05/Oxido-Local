@@ -40,6 +40,10 @@ async function startConsumers() {
   await consumer.connect();
   await consumer.subscribe({ topic: PEDIDOS, fromBeginning: true });
   await consumer.run({
+    // Igual que en shared/consumidor.js: autoCommit* va en run(), no en kafka.consumer().
+    autoCommit: true,
+    autoCommitInterval: Number(process.env.AUTOCOMMIT_MS || 2000),
+    autoCommitThreshold: Number(process.env.AUTOCOMMIT_CADA || 100),
     eachMessage: async ({ message }) => {
       const e = parseEvent(message);
       if (!e || !e.eventId || !e.pedidoId) return;

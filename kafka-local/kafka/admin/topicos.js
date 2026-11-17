@@ -6,6 +6,7 @@ function definicionTopico({
   particiones,
   retencionDias,
   retencionMs,            // alternativa a retencionDias (útil para demos de retención cortas)
+  segmentMs,              // rotación de segmentos: sin esto, retention.ms corto no borra nada
   retencionBytes,
   cleanupPolicy = 'delete',
   configExtra = {},
@@ -16,6 +17,7 @@ function definicionTopico({
   const entradas = {
     'cleanup.policy': cleanupPolicy,
     'retention.ms': String(Math.round(retencionMs ?? retencionDias * 86400000)),
+    ...(segmentMs !== undefined ? { 'segment.ms': String(Math.round(segmentMs)) } : {}),
     ...(retencionBytes ? { 'retention.bytes': String(retencionBytes) } : {}),
     ...(replicationFactor > 1 ? { 'min.insync.replicas': String(minIsr) } : {}),
     ...Object.fromEntries(Object.entries(configExtra).map(([k, v]) => [k, String(v)])),

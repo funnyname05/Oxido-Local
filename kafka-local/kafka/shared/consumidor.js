@@ -11,13 +11,44 @@ const { Partitioners } = require('kafkajs');
 const { crearKafka } = require('./kafka');
 const { validar } = require('./dto');
 const { PEDIDOS, dltDe } = require('./topics');
+const { definicionTopico } = require('../admin/topicos');
 
 const BACKOFF_MS = Number(process.env.BACKOFF_MS || 1000);
 const LOG_CADA = Number(process.env.LOG_CADA || 500);
 const VERBOSE = process.env.VERBOSE !== 'false';
 const FIN_RAFAGA_MS = 5000;   // sin mensajes durante este tiempo = terminó la ráfaga
 
+// KafkaJS trae autoCommitInterval=null y autoCommitThreshold=null por defecto: con
+// autoCommit=true los offsets SOLO se confirman al terminar un lote completo. Como un
+// lote puede traer hasta 1 MB (maxBytesPerPartition), un consumidor lento tarda mucho
+// en cerrar el lote y el lag parece congelado. Fijamos un intervalo y un umbral para
+// que el offset avance de forma predecible y el panel de lag refleje la realidad.
+const AUTOCOMMIT_MS = Number(process.env.AUTOCOMMIT_MS || 2000);
+const AUTOCOMMIT_CADA = Number(process.env.AUTOCOMMIT_CADA || 100);
+
 const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Crea la DLT si no existe. Sin esto, un grupo nuevo (p. ej. GROUP_ID=report-v2)
+// publicaría en un tópico inexistente: el productor reintenta y bloquea el eachMessage,
+// el consumidor deja de mandar heartbeats y el coordinador lo expulsa del grupo.
+async function asegurarDlt(kafka, topic, groupId) {
+  if (typeof kafka.admin !== 'function') return;   // Kafka falso en las pruebas
+  const admin = kafka.admin();
+  try {
+    await admin.connect();
+    const existentes = await admin.listTopics();
+    if (existentes.includes(topic)) return;
+    await admin.createTopics({
+      waitForLeaders: true,
+      topics: [definicionTopico({ topic, particiones: 3, retencionDias: 30 })],
+    });
+    console.log(`[${groupId}] DLT creada automáticamente: ${topic}`);
+  } catch (e) {
+    console.warn(`[${groupId}] no se pudo asegurar la DLT ${topic}: ${e.message}`);
+  } finally {
+    await admin.disconnect().catch(() => {});
+  }
+}
 
 async function iniciarConsumidor({
   clientId,
@@ -124,16 +155,23 @@ async function iniciarConsumidor({
   });
 
   await consumer.connect();
+  await asegurarDlt(kafka, topicDlt, groupId);
   await dlt.connect();
   await consumer.subscribe({ topic: PEDIDOS, fromBeginning });
 
   await consumer.run({
+    // OJO: autoCommit* son opciones de run(), NO de kafka.consumer(). Si se pasan
+    // al constructor se ignoran en silencio y quedan en null (commit solo al cerrar lote).
+    autoCommit: true,
+    autoCommitInterval: AUTOCOMMIT_MS,      // confirma como máximo cada 2 s
+    autoCommitThreshold: AUTOCOMMIT_CADA,   // o cada 100 mensajes resueltos
     eachMessage: async (payload) => {
       try { await manejar(payload); }
       finally { marcarProgreso(); }
     },
   });
-  // Al terminar eachMessage sin error, KafkaJS confirma (commit) el offset.
+  // KafkaJS confirma el offset cada AUTOCOMMIT_MS o cada AUTOCOMMIT_CADA mensajes
+  // (y siempre al cerrar un lote), así el lag avanza aunque el lote sea muy grande.
 
   // Ctrl+C: salir del grupo de forma ordenada (provoca rebalanceo inmediato)
   if (senales) {

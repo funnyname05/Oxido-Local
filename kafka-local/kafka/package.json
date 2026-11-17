@@ -12,9 +12,13 @@
     "topics": "node admin/setup.js",
     "admin": "node admin/server.js",
     "generar": "node bridge/generar.js",
+    "carga": "node bridge/carga.js",
     "producer": "node bridge/producer.js",
     "report": "node report/consumer.js",
     "audit": "node audit/consumer.js",
+    "lag": "node admin/lag.js",
+    "replicas": "node admin/replicas.js",
+    "retencion": "node admin/retencion.js",
     "test": "node --test"
   },
   "dependencies": {
