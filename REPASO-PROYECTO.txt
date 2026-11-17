@@ -1,0 +1,1012 @@
+================================================================================
+  PEDIDOS360 - REPASO DE ESTUDIO PARA LA PRESENTACION
+  Tema central: el paso de AWS a un entorno 100% local y, sobre todo, KAFKA
+================================================================================
+
+Este documento es un repaso de estudio para defender el proyecto. Esta ordenado
+para que puedas ir de lo general a lo particular:
+
+  0. Resumen ejecutivo (que es el proyecto y que cambio).
+  1. La migracion de AWS a Local (que habia, por que se cambio y como).
+  2. Kafka: teoria y conceptos (la parte que mas se pregunta).
+  3. Como esta implementado Kafka en el proyecto (arquitectura por carpeta/archivo).
+  4. Los cuatro casos de demostracion (scripts demo/caso1..caso4).
+  5. Trampas, preguntas tipicas y respuestas cortas.
+
+Convencion: los bloques de codigo/comandos van en texto plano; las rutas son
+relativas a la raiz del repositorio (C:\Users\Usuario\Desktop\Web).
+
+
+================================================================================
+  0. RESUMEN EJECUTIVO
+================================================================================
+
+Pedidos360 ("Oxido") es una tienda de e-commerce con catalogo (armas, ropa,
+herramientas), pedidos con ciclo de vida (CREADO -> ACEPTADO -> EN_PREPARACION ->
+DESPACHADO -> ENTREGADO / CANCELADO), reportes, auditoria y notificaciones.
+
+El proyecto tiene cuatro piezas en el repositorio:
+
+  - Backend/         -> el backend ORIGINAL, escrito para AWS (API Gateway +
+                        Lambda + DynamoDB + SNS + SQS). Es el "antes".
+  - rust_tiendaa/    -> el frontend (React + TypeScript + Vite) que consume la API.
+  - local-backend/   -> el backend NUEVO, 100% local (Node.js + Express + SQLite +
+                        Kafka). Es el "despues".
+  - kafka-local/     -> la infraestructura de mensajeria: Kafka en Docker, el
+                        contrato de eventos v2, los consumidores de ejemplo
+                        (report/audit), las herramientas de administracion y las
+                        demostraciones.
+
+La idea del cambio: quitar la dependencia de AWS (que cuesta dinero, requiere
+Internet y no se puede probar sin desplegar) y reemplazar la mensajeria gestionada
+(SNS/SQS) por KAFKA corriendo en Docker en el propio computador. Lo unico que sigue
+siendo externo es el proveedor de identidad: Microsoft Entra ID (el login).
+
+Mensaje de una linea para la defensa:
+  "Pasamos de una arquitectura serverless en la nube a un stack local
+   reproducible con Docker; el corazon del sistema es Kafka, que reemplaza a
+   SNS/SQS y nos da orden por pedido, escalabilidad horizontal, reintentos, DLT,
+   replicacion y control de retencion."
+
+
+================================================================================
+  DIAGRAMA GENERAL (ASCII)
+================================================================================
+
+1) De AWS a Local (que reemplaza a que):
+
+   ANTES (AWS)                          DESPUES (todo local, salvo el login)
+   ------------------------------       ----------------------------------------
+   API Gateway (HTTP API)         --->  Express   (local-backend/server.js :3000)
+   Lambda (*.mjs, Node + SDK v3)  --->  middlewares + consumers.js
+   DynamoDB (Catalog/Orders/...)  --->  SQLite    (local-backend/data/app.db)
+   SNS + SQS (eventos y colas)    --->  KAFKA     (pedidos.eventos + DLT)
+   SES (correo)                   --->  simulacion por consola ([email-sim])
+   IAM + autorizador JWT          --->  roles del token de Entra (auth.js)
+   Entra ID (login)               --->  Entra ID   (SE MANTIENE: unico externo)
+
+2) Flujo del sistema (quien habla con quien):
+
+   FRONTEND  rust_tiendaa  (React + Vite)
+      |  login con MSAL
+      v
+   [ Entra ID ]  <-- unico servicio externo (valida la identidad)
+      ^
+      |  token JWT
+      |
+   FRONTEND
+      |  HTTP + Authorization: Bearer <JWT>
+      v
+   [ local-backend :3000 ]
+      - Express: /catalog /orders /notifications /report/summary /audit /me
+      - auth.js: valida el JWT contra las claves publicas de Entra (JWKS)
+      - SQLite app.db: products, orders, notifications, audit_events, KPIs
+      - orders.js -> publishEvent(topic, evento)      (key = pedidoId)
+      |
+      |  1 evento por cada cambio de estado de un pedido
+      v
+   [ KAFKA (Docker) ]
+      pedidos.eventos  [ p0 ] [ p1 ] [ p2 ]   key = pedidoId -> orden por pedido
+          |
+          +--> grupo "local-backend" -> reportes + auditoria + notificaciones
+          +--> grupo "report"        -> KPIs      -> pedidos.eventos.report.dlt
+          +--> grupo "audit"         -> timeline  -> pedidos.eventos.audit.dlt
+      audit.timeline  <--  (el servicio audit publica aqui)
+      admin API :3001 (lag/replicas/retencion)   |   Kafka UI :8080
+
+
+================================================================================
+  1. MIGRACION DE AWS A LOCAL
+================================================================================
+
+1.1 QUE HABIA EN AWS (el "antes")
+
+La arquitectura original era serverless:
+
+  - API Gateway: puerta de entrada HTTP. Enrutaba cada ruta a una Lambda.
+  - Lambda: funciones sin servidor, cada una con una responsabilidad
+    (catalogo, pedidos, reportes, notificaciones, etc.). TODAS estan escritas en
+    Node.js con modulos ESM (.mjs) y AWS SDK v3. Ojo: las carpetas "oxido-*" NO
+    son Rust (pese al nombre); tambien son Node.js.
+  - DynamoDB: base de datos NoSQL gestionada (tablas de productos, pedidos,
+    notificaciones, auditoria, etc.).
+  - SNS (Simple Notification Service): "pub/sub" gestionado. Un publicador manda
+    un mensaje a un "topic" y varios suscriptores lo reciben. Se usaba para
+    difundir eventos de pedidos.
+  - SQS (Simple Queue Service): cola gestionada. Un productor encola y un
+    consumidor saca mensajes. Se usaba para trabajo asincrono (notificar,
+    generar boletas, preparar pedidos).
+  - (segun la funcion) tambien SES para correos, EventBridge, S3, e IAM para
+    permisos. [Se completa con el detalle por funcion mas abajo.]
+
+El flujo era: el frontend llamaba a API Gateway -> una Lambda validaba y
+respondia -> los cambios de estado de un pedido se publicaban como eventos ->
+SNS los difundia y SQS los encolaba -> otras Lambdas los consumian para
+notificar, auditar y reportar.
+
+1.2 POR QUE SE MIGRO (los problemas del "antes")
+
+  - Costo: cada servicio (API Gateway, Lambda, DynamoDB, SNS, SQS) se cobra por
+    uso; para un proyecto academico y para demostrar en vivo no convenia.
+  - Dependencia de Internet y de la nube: sin conexion o sin credenciales no
+    funcionaba nada; no se podia correr "en el notebook".
+  - Dificil de reproducir: probar un cambio exigia desplegar (SAM/Serverless);
+    no habia una demo simple de "levanto todo con un comando".
+  - Poca visibilidad de la mensajeria: SNS/SQS son cajas negras; no se ve el
+    "lag", ni las particiones, ni el orden, ni la replicacion. Kafka si lo
+    muestra y permite jugar con ello.
+  - El foco de la evaluacion es Kafka: se necesita un entorno donde Kafka sea
+    visible, configurable y demostrable.
+
+1.3 QUE SE MANTIENE: ENTRA ID (Microsoft)
+
+No todo se volvio local. La AUTENTICACION sigue siendo externa y real: el
+frontend hace login con Microsoft Entra ID (MSAL) y obtiene un token JWT; el
+backend local valida ese token contra las claves publicas (JWKS) de Entra. Es
+decir, la identidad de los usuarios es de verdad (no simulada), solo la
+infraestructura de datos y mensajeria es local.
+
+  - Frontend: MSAL obtiene el token (scope de la API).
+  - Backend local (auth.js): verifica firma, emisor (issuer) y audiencia, y lee
+    los roles del token (Admin / Operador / Cliente / Auditor).
+
+1.4 MAPEO: DE SERVICIO AWS A EQUIVALENTE LOCAL
+
+  AWS                          ->  Local (proyecto nuevo)
+  ------------------------------------------------------------------------------
+  API Gateway                  ->  Express (local-backend/server.js), puerto 3000
+  Lambda (Node)                ->  funciones/middlewares de Express + un
+                                   consumidor de Kafka (local-backend/consumers.js)
+  DynamoDB                     ->  SQLite (node:sqlite / DatabaseSync) en
+                                   local-backend/data/app.db
+  SNS (pub/sub de eventos)     ->  Kafka (topico pedidos.eventos)
+  SQS (colas de trabajo)       ->  Kafka (mismo topico + grupos de consumidores)
+  SES (correo)                 ->  simulacion por consola (log "[email-sim]")
+  CloudWatch/Logs              ->  consola + Kafka UI (http://localhost:8080)
+  IAM                          ->  roles del token de Entra + middlewares
+
+La clave del mapeo: SNS + SQS se reemplazan por UN SOLO Kafka. Kafka puede hacer
+de pub/sub (varios grupos leen el mismo topico, cada uno con su offset) y de cola
+(compites dentro de un grupo), con mas control (particiones, orden, retencion,
+replicacion, reintentos, DLT).
+
+1.5 QUE GANA EL SISTEMA CON EL CAMBIO
+
+  - Reproducible: "npm run up && npm run setup" y queda todo andando.
+  - Gratis y offline: solo hace falta Docker Desktop.
+  - Observable: Kafka UI, monitor de lag, monitor de replicas, endpoint de admin.
+  - Ensenable: se pueden mostrar particiones, lag, replicacion, retencion y
+    tuning del productor con numeros reales (los 4 casos de demo).
+  - Mismo contrato de negocio: los eventos son los mismos (contrato v2), asi que
+    los consumidores no cambiaron al migrar; solo cambio el "transporte".
+
+1.6 CONTRATO DE EVENTO v2 (el idioma comun)
+
+Todos los servicios hablan el mismo idioma: un evento JSON versionado.
+
+  {
+    "eventId": "8ae4d8b2-...",       // unico (idempotencia)
+    "tipo": "PEDIDO_CREADO",         // uno de los 6 tipos
+    "version": 2,
+    "fecha": "2026-11-11T15:12:54.361Z",
+    "pedidoId": "PED-MKOR-000003",   // ademas es la KEY del mensaje
+    "clienteId": "CLI-0397",
+    "total": 19470,
+    "actor": { "usuarioId": "CLI-0397", "rol": "CLIENTE" },
+    "estadoAnterior": null,
+    "estadoNuevo": "CREADO",
+    "items": [ { "productoId": "PRD-002", "cantidad": 1, "precioUnitario": 4200, ... } ],
+    "canal": "APP",
+    "comuna": "Providencia",
+    "sucursalId": "SUC-01"
+  }
+
+  - 6 tipos: PEDIDO_CREADO, PEDIDO_ACEPTADO, PEDIDO_EN_PREPARACION,
+    PEDIDO_DESPACHADO, PEDIDO_ENTREGADO, PEDIDO_CANCELADO.
+  - KEY del mensaje = pedidoId (para que todo un pedido caiga en la MISMA
+    particion y llegue en orden).
+  - Header correlationId: une todos los eventos de un mismo pedido.
+
+
+================================================================================
+  2. KAFKA: TEORIA Y CONCEPTOS
+================================================================================
+
+2.1 QUE ES KAFKA
+
+Kafka es una plataforma de mensajeria distribuida basada en un LOG append-only
+(se agrega al final, nunca se modifica lo ya escrito). Sirve para desacoplar quien
+produce datos de quien los consume. En vez de que el productor llame directo al
+consumidor, el productor escribe en Kafka y el consumidor lee de Kafka cuando
+puede. Esa separacion es lo que da tolerancia a fallos y escalabilidad.
+
+Analogia: Kafka es como una cinta transportadora (o un diario/bitacora). Los
+productores dejan cajas en la cinta; los consumidores las recogen a su ritmo. La
+caja queda en la cinta un tiempo (retencion) y cada consumidor recuerda por donde
+iba (offset).
+
+2.2 POR QUE KAFKA Y NO SNS/SQS (beneficios concretos)
+
+  - UN solo sistema hace pub/sub (SNS) y colas (SQS).
+  - PERSISTENCIA: los mensajes se guardan en disco y se pueden RELEER. En SQS el
+    mensaje se borra al confirmarlo; en Kafka queda hasta que expire la retencion.
+    Esto permite "replay": reconstruir KPIs o auditoria desde el inicio.
+  - ORDEN POR CLAVE: dentro de una particion el orden es total. Con key=pedidoId,
+    todos los eventos de un pedido llegan en orden (clave para validar
+    transiciones como "no se puede despachar sin aceptar").
+  - ESCALABILIDAD HORIZONTAL: se agregan consumidores al mismo grupo y Kafka
+    reparte las particiones entre ellos (caso 1).
+  - TOLERANCIA A FALLOS: con replicacion (RF=3) y min.insync.replicas, si cae un
+    broker el sistema sigue (caso 2).
+  - CONTROL: retencion por tiempo y por tamano (caso 3), compresion y lotes en el
+    productor (caso 4).
+  - REINTENTOS Y DLT: los errores no se pierden; se reintentan y, si no se pueden
+    resolver, van a una Dead Letter Topic.
+
+2.3 CONCEPTOS CLAVE (glosario para la defensa)
+
+  - Broker: un servidor de Kafka. Aqui corre en Docker (contenedor "kafka").
+  - Cluster: conjunto de brokers. En el caso 2 son 3 (p360-kafka-1/2/3).
+  - Topic (topico): categoria/canal con nombre (p. ej. pedidos.eventos). Es como
+    una tabla o una carpeta de mensajes.
+  - Partition (particion): un topic se divide en N particiones (aqui 3). Cada
+    particion es un log ordenado e independiente. Las particiones son la unidad
+    de PARALELISMO: mas particiones = mas consumidores en paralelo.
+  - Offset: numero de posicion de un mensaje DENTRO de una particion. Es la
+    "direccion" del mensaje (particion 1, offset 42).
+  - Key: la clave del mensaje. Kafka decide la particion con hash(key) % N. Misma
+    key -> misma particion -> mismo orden. Aqui key = pedidoId.
+  - Productor (producer): quien escribe en un topic.
+  - Consumidor (consumer): quien lee de un topic.
+  - Consumer group (grupo de consumidores): un conjunto de consumidores que se
+    REPARTEN las particiones de un topic. Cada particion la lee UN solo miembro
+    del grupo (asi no se procesa dos veces). Otro grupo distinto lee lo mismo de
+    forma independiente (aqui: grupo "report" y grupo "audit" leen ambos
+    pedidos.eventos, cada uno con su propio offset).
+  - Offset confirmado (committed offset): hasta donde el grupo ya proceso. Kafka
+    lo guarda en el topic interno __consumer_offsets.
+  - LAG: high - confirmado. "high" es el ultimo offset del topic; si el grupo no
+    confirmo nada se usa "low". Lag = cuantos mensajes faltan por procesar. NO es
+    tiempo: es un conteo de mensajes.
+  - low / high watermark: low = primer offset disponible (puede ser > 0 si se
+    borraron mensajes por retencion); high = ultimo offset + 1 (donde se
+    escribira el proximo).
+  - Rebalanceo: cuando entra o sale un consumidor del grupo, Kafka reparte de
+    nuevo las particiones. Se ve en el evento GROUP_JOIN ("particiones
+    asignadas: [0] [1] [2]").
+  - Retencion (retention.ms / retention.bytes): cuanto tiempo/tamano se guardan
+    los mensajes antes de borrarse. Se borra por SEGMENTO completo.
+  - Segmento (segment.ms / segment.bytes): Kafka parte el log de cada particion
+    en archivos (segmentos). Solo borra segmentos ya cerrados y expirados; por eso
+    hace falta bajar segment.ms para ver el borrado rapido.
+  - cleanup.policy: "delete" (borra por tiempo/tamano) o "compact" (conserva el
+    ultimo valor por key). Aqui audit.timeline usa "compact,delete".
+  - Replicacion (replication.factor / RF): cuantas copias de cada particion hay.
+    RF=3 = 3 copias en 3 brokers.
+  - Lider y replicas: cada particion tiene un broker lider (atiende lecturas y
+    escrituras) y brokers replicas (copias).
+  - ISR (In-Sync Replicas): las replicas que estan al dia con el lider. Si una se
+    atrasa o su broker cae, sale del ISR: la particion queda "SUB-REPLICADA".
+  - min.insync.replicas: minimo de replicas que deben confirmar para aceptar una
+    escritura con acks=all. Con RF=3 y min.insync.replicas=2, se tolera la caida
+    de UN broker sin perder datos.
+  - acks (confirmaciones del productor):
+      acks=0 -> no espera confirmacion (rapido, puede perder mensajes).
+      acks=1 -> espera al lider (puede perder si el lider cae antes de replicar).
+      acks=-1 (all) -> espera a todas las replicas en ISR (seguro).
+  - Idempotencia del productor: con idempotent=true y acks=all, Kafka evita
+    duplicados causados por reintentos de red (mismo mensaje no se escribe dos
+    veces).
+  - Exactly-once / at-least-once: el consumidor aqui es AT-LEAST-ONCE (puede
+    reentregar); por eso la IDEMPOTENCIA se maneja por eventId en el consumidor.
+  - DLT (Dead Letter Topic): topico aparte donde se depositan los mensajes que no
+    se pudieron procesar (JSON invalido, contrato roto, error de negocio). Aqui hay
+    una DLT POR CONSUMIDOR: pedidos.eventos.<grupo>.dlt, para saber QUIEN fallo.
+  - Compresion (compression): el productor comprime el lote (aqui gzip). Reduce
+    el tamano en red/disco a cambio de CPU.
+  - Batching / lote: agrupar varios mensajes en un solo send. Menos llamadas de
+    red = mas rendimiento.
+
+2.4 GARANTIA DE ORDEN (la pieza que hace valido el negocio)
+
+Regla del caso: "no se puede despachar sin aceptar". Esto SOLO se puede comprobar
+si los eventos de un pedido llegan en orden. Kafka garantiza orden DENTRO de una
+particion, y como la key es pedidoId, todos los eventos de un pedido van a la
+misma particion -> llegan en orden. Si se cambiara la key a eventId, los eventos
+del mismo pedido se repartirian entre particiones y aparecerian "transiciones
+invalidas" falsas. (Experimento: KEY_POR=eventId.)
+
+
+================================================================================
+  3. ARQUITECTURA DEL PROYECTO (CARPETA POR CARPETA, ARCHIVO POR ARCHIVO)
+================================================================================
+
+Raiz del repositorio:  C:\Users\Usuario\Desktop\Web
+  - Backend/         backend original AWS (el "antes")
+  - rust_tiendaa/    frontend React + Vite
+  - local-backend/   backend local (el "despues")
+  - kafka-local/     infraestructura Kafka + demos
+  - .gitignore       ignora node_modules, .env, dist y la base de datos local
+
+--------------------------------------------------------------------------------
+3.A  kafka-local/kafka/  -> LA INFRAESTRUCTURA DE MENSAJERIA
+--------------------------------------------------------------------------------
+
+Es el modulo mas importante para la defensa. Contiene el contrato, los
+consumidores de ejemplo, las herramientas de administracion y las demos.
+
+3.A.1  shared/  (el contrato y la infraestructura comun)
+
+  shared/dto.js
+    Define el contrato del evento v2 y su validacion. Exporta VERSION(=2), TIPOS
+    (los 6 tipos), ESTADOS, ROLES, estadoDe(), crearEvento() y validar().
+    crearEvento() arma el objeto con valores por defecto (eventId UUID, fecha
+    ahora, estadoNuevo derivado del tipo). validar() revisa la FORMA del evento:
+    version=2, actor con rol valido, canal obligatorio, estadoNuevo coherente con
+    el tipo, items obligatorios en PEDIDO_CREADO con cantidad>0, y que total
+    cuadre con la suma de cantidad x precioUnitario. Devuelve [] si es valido o la
+    lista de errores. (No valida transiciones: eso es de estados.js.)
+
+  shared/estados.js
+    La maquina de estados del pedido. TRANSICIONES dice que tipo puede seguir a
+    cual (INICIO->CREADO->ACEPTADO->EN_PREPARACION->DESPACHADO->ENTREGADO;
+    se puede cancelar hasta EN_PREPARACION). FINALES = ENTREGADO/CANCELADO.
+    transicionValida(anterior, nuevo) responde si el salto es legal. Comentario
+    clave: solo se puede comprobar con eventos EN ORDEN, y eso lo da Kafka con la
+    key=pedidoId.
+
+  shared/topics.js
+    La topologia de topicos (una sola fuente de verdad). Define PEDIDOS
+    ("pedidos.eventos"), AUDIT_TIMELINE ("audit.timeline"), las DLT
+    (DLT_REPORT, DLT_AUDIT), la funcion dltDe(grupo) = "pedidos.eventos.<grupo>.dlt"
+    y el arreglo TOPICOS con particiones, retencion y policy de cada uno:
+      - pedidos.eventos: 3 particiones, retencion 7 dias, 512 MB por particion.
+      - pedidos.eventos.report.dlt / .audit.dlt: 3 particiones, 30 dias.
+      - audit.timeline: 3 particiones, 30 dias, cleanup.policy "compact,delete".
+    Regla: todo topico nuevo se agrega AQUI y se crea con "npm run setup".
+
+  shared/kafka.js
+    Fabrica del cliente Kafka (crearKafka(clientId)). Lee KAFKA_BROKERS (uno o
+    varios, separados por coma), fija logLevel=WARN y una politica de reintentos
+    (initialRetryTime 300 ms, retries 8). Es el punto unico de conexion.
+
+  shared/consumidor.js  (corazon de la mensajeria del consumidor)
+    iniciarConsumidor({ clientId, groupId, procesar, ... }) monta todo el
+    andamiaje para que un servicio solo escriba su logica de negocio:
+      - Parsea el JSON y valida el contrato; si falla -> DLT.
+      - Reintentos con backoff exponencial (1s, 2s, 4s) para errores
+        "reintentables"; si el error trae reintentable=false (error de negocio,
+        p. ej. transicion invalida) va DIRECTO a la DLT.
+      - asegurarDlt(): crea la DLT del grupo si no existe (sin esto, un grupo
+        nuevo publicaria en un topico inexistente, el eachMessage se bloquea y el
+        consumidor es expulsado del grupo por no mandar heartbeats).
+      - enviarADlt(): publica el mensaje original + headers con quien fallo,
+        cuando, por que, topic/particion/offset de origen.
+      - autoCommit configurado BIEN: autoCommit=true con autoCommitInterval=2000
+        ms y autoCommitThreshold=100. IMPORTANTE: estas opciones van en run(), NO
+        en kafka.consumer(); si se pasan al constructor se ignoran y el offset
+        solo se confirma al cerrar un lote grande (el lag parece congelado).
+      - Muestra "particiones asignadas" en el evento GROUP_JOIN (para ver el
+        rebalanceo).
+      - Imprime resumen "fin de rafaga": mensajes, segundos y msg/s.
+
+  shared/args.js
+    Parser minimo de flags --clave=valor y --bandera; helpers numero(), dormir(),
+    segundos(). Lo usan las herramientas de admin y las demos.
+
+3.A.2  bridge/  (los "productores": simuladores del servicio de pedidos)
+
+  bridge/eventos.js
+    Generacion de eventos SIMULADOS, logica pura (sin Kafka). Tiene el catalogo de
+    prueba (9 productos), comunas y sucursales. Crea pedidos base (con su
+    pedidoId, clienteId, items, total, correlationId) y sus eventos en orden
+    cronologico, respetando el flujo de estados (y un porcentaje de cancelaciones
+    con probCancelar). Usa un RNG con semilla para que sea REPRODUCIBLE. Los
+    pedidos "recientes" quedan en curso (solo se emiten los eventos que ya
+    ocurrieron a la hora actual), asi el panel de estados activos tiene datos
+    reales.
+
+  bridge/generar.js
+    Publicador de VOLUMEN. Genera N eventos (por defecto 5000) y los publica en
+    pedidos.eventos en LOTES (--lote=200). Valida cada evento antes de enviarlo.
+    Usa producer idempotente (idempotent=true, maxInFlightRequests=1). Al final
+    calcula el reparto por particion comparando offsets altos antes/despues y
+    muestra msg/s y llamadas a send. Key = pedidoId.
+
+  bridge/producer.js
+    Publicador de DEMOS y ERRORES (el "juguete" para provocar casos). Modos:
+      (sin flags) N eventos de 3+ pedidos avanzando por sus 5 estados.
+      --malo        JSON roto + evento sin pedidoId (van a las dos DLT).
+      --falla       evento valido que report no puede procesar (reintentos + DLT).
+      --total-malo  PEDIDO_CREADO cuyo total no cuadra con items.
+      --salto       pedido que pasa de CREADO directo a DESPACHADO (transicion
+                    invalida: solo report lo manda a DLT; audit lo guarda).
+      --duplicado   el mismo PEDIDO_CREADO dos veces (mismo eventId).
+    Variable KEY_POR=eventId permite romper el orden a proposito (experimento).
+
+  bridge/carga.js
+    Benchmark del PRODUCTOR (base del caso 4). Modos "simple" (un send por evento)
+    y "lote" (agrupa). Parametros: --count, --lote, --lingerMs (emulado, KafkaJS
+    no tiene linger.ms), --acks (0/1/-1), --compresion (none/gzip), --topic (por
+    defecto pedidos.carga para no ensuciar los consumidores reales), --particiones,
+    --rf. Reporta msg/s, llamadas a send, bytes logicos y (con gzip) el porcentaje
+    del tamano original.
+
+3.A.3  report/  y  audit/  (los dos consumidores de ejemplo)
+
+  report/consumer.js
+    Servicio "report" (groupId=report). Su funcion procesar() aplica la regla de
+    transiciones (no se puede despachar sin aceptar) e ignora duplicados por
+    eventId. Tiene PROCESS_DELAY_MS para simular una consulta lenta a BD y una
+    falla simulada (clienteId=CLI-FALLA) para mostrar reintentos + DLT. Al final
+    imprime los KPIs.
+
+  report/kpis.js
+    El NEGOCIO puro (sin Kafka ni HTTP): aplicar(evento) actualiza KPIs y
+    obtener() los devuelve. KPIs: ventas por hora, lead time promedio, pedidos
+    activos por estado y top 3 productos. Maneja idempotencia con un Set de
+    eventIds vistos; IDEMPOTENCIA=off desactiva la proteccion (experimento de
+    doble conteo). Es una version en memoria de lo que local-backend guarda en
+    SQLite.
+
+  audit/consumer.js
+    Servicio "audit" (groupId=audit). Lee los MISMOS eventos que report, con su
+    propio offset (otro grupo). Guarda cada evento en una tabla en memoria y
+    publica un registro legible en audit.timeline: quien / que / cuando / desde
+    donde. Aqui vive su propio productor porque publicar en audit.timeline es una
+    decision de ESTE servicio (no de shared/).
+
+3.A.4  admin/  (creacion de topicos y monitores)
+
+  admin/topicos.js
+    definicionTopico(): traduce { topic, particiones, retencionDias/retencionMs,
+    segmentMs, retencionBytes, cleanupPolicy } al formato de admin.createTopics.
+    Lee REPLICATION_FACTOR y MIN_INSYNC_REPLICAS (por defecto min.insync.replicas=2
+    si RF>=3, para tolerar la caida de un broker con acks=all).
+
+  admin/setup.js
+    Crea los topicos definidos en shared/topics.js (npm run setup / npm run
+    topics). El mismo codigo que crea los topicos esta versionado: la
+    configuracion es replicable.
+
+  admin/lag.js
+    Monitor de LAG (base del caso 1). Calcula lag = high - offset confirmado (usa
+    low si el grupo aun no confirmo). Muestra miembros del grupo y el lag por
+    particion. Modos: refresco continuo (--cada) o --una-vez (una foto en JSON).
+
+  admin/replicas.js
+    Monitor de lider/replicas/ISR por particion (base del caso 2). Muestra
+    brokers, controlador, clusterId y, por particion, lider, replicas, isr y si
+    esta OK o SUB-REPLICADA (isr.length < replicas.length). Modos --watch y --todos
+    (incluye topicos internos __consumer_offsets).
+
+  admin/retencion.js
+    Demostracion de RETENCION (base del caso 3). Crea/actualiza un topico de demo
+    (pedidos.demo-retencion) con retention.ms y segment.ms cortos, publica en
+    "olas" separadas por segment.ms para que el primer segmento expire mientras el
+    segundo sigue vivo, y muestra una tabla: segundos, low, high y "disponibles"
+    (high-low). Al final comprueba con un CONSUMIDOR NUEVO que arranca en el low
+    actual (no en 0). Explica que Kafka borra SEGMENTOS completos, no mensajes
+    sueltos, por eso hay que bajar segment.ms.
+
+  admin/server.js
+    API HTTP de administracion de Kafka (npm run admin), puerto 3001 (para no
+    chocar con local-backend en 3000). Endpoints:
+      POST   /admin/topics            crear topico
+      GET    /admin/topics            listar (con lider/replicas/ISR)
+      PUT    /admin/topics/:t         cambiar retencion/segmento
+      DELETE /admin/topics/:t         borrar
+      GET    /admin/groups            grupos y miembros
+      GET    /admin/groups/:g/lag     lag de un grupo (high - confirmado)
+
+3.A.5  demo/  (los cuatro scripts de demostracion)
+
+  demo/caso1.cmd  Escalabilidad: el lag baja al sumar consumidores.
+  demo/caso2.cmd  Replicacion: cae un broker y el cluster sigue.
+  demo/caso3.cmd  Retencion: Kafka borra mensajes viejos.
+  demo/caso4.cmd  Tuning del productor: lotes y compresion.
+  (Ver la Parte 4 para el detalle y los resultados.)
+
+3.A.6  docker/  y  configuracion
+
+  docker-compose.yml
+    Un broker (uso diario): ZooKeeper + Kafka + Kafka UI. Publica 9092 (para el
+    codigo Node en localhost) y 29092 (para la red interna de Docker, la usa Kafka
+    UI). Kafka UI en http://localhost:8080. Auto-creacion de topicos DESACTIVADA
+    (los topicos se crean desde codigo). KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS=10000
+    para que el chequeo de retencion sea rapido (por defecto son 5 min) y se vea el
+    borrado en la demo.
+
+  docker-compose.cluster.yml
+    Cluster de 3 brokers (proyecto "p360-cluster", contenedores p360-kafka-1/2/3)
+    para el caso de replicacion. Comparte los puertos 9092/8080 con el broker
+    unico: NUNCA levantar los dos a la vez.
+
+  package.json
+    Scripts: up/down, up:cluster/down:cluster, setup/topics, admin, generar, carga,
+    producer, report, audit, lag, replicas, retencion, test (node --test).
+
+  test/
+    7 archivos de pruebas (node --test) que NO necesitan Kafka real (usan un Kafka
+    simulado): dto.test.js, estados.test.js, kpis.test.js, report.test.js,
+    audit.test.js, generador.test.js, consumidor.test.js. Cubren contrato,
+    transiciones, KPIs (idempotencia), flujo report/audit, generador y la
+    infraestructura del consumidor (reintentos y DLT).
+
+--------------------------------------------------------------------------------
+3.B  local-backend/  -> EL BACKEND NUEVO (API + SQLite + Kafka), puerto 3000
+--------------------------------------------------------------------------------
+
+  server.js
+    El API Express. Middlewares: cors, express.json. Rutas:
+      GET  /me                    valida el token y devuelve el usuario/roles.
+      GET  /catalog               lista productos (filtro por category).
+      POST/PUT/DELETE /catalog    CRUD, solo rol Admin.
+      GET  /notifications         notificaciones del usuario (mas recientes).
+      PUT  /notifications/:id/read  marcar leida.
+      GET  /report/summary        KPIs (solo Admin).
+      GET  /audit                 eventos de auditoria con filtros (Admin/Auditor).
+      GET  /health                healthcheck.
+      (rutas de pedidos)          se registran desde orders.js.
+    Al arrancar, ademas de escuchar, levanta los consumidores de Kafka en
+    background con reintento (por si Kafka tarda en estar listo). Reutiliza el
+    contrato de kafka-local (dto.js y topics.js) para no duplicar definiciones.
+
+  db.js
+    La "base de datos": SQLite via node:sqlite (DatabaseSync), sin instalar nada.
+    Archivo local-backend/data/app.db (con WAL y foreign_keys ON). Crea las tablas:
+    products, orders, notifications, audit_events y las tablas de reportes
+    (report_status, report_sales_hour, report_lead_day, report_products,
+    report_customers, report_order_state, report_processed_events). Siembra 9
+    productos si la tabla esta vacia. (La base NO se versiona; se regenera.)
+
+  auth.js
+    Validacion del token de Entra ID. Lee AZURE_TENANT_ID y AZURE_API_AUDIENCE,
+    descarga las claves publicas (createRemoteJWKSet) y verifica firma, emisor
+    (v1 y v2) y audiencia. getRoles() normaliza los roles del claim (array o
+    string) y authMiddleware exige el token (Bearer).
+
+  kafka.js
+    Cliente y productor de Kafka del backend local. getProducer() conecta un
+    productor idempotente una sola vez (reutiliza la conexion). publishEvent()
+    envia un evento al topic con acks=-1 y key = evento.pedidoId.
+
+  orders.js
+    La logica de PEDIDOS: crear, listar (segun rol), ver uno y cambiar de estado.
+    Define los estados, las transiciones permitidas y que estados retienen stock
+    (ACEPTADO/EN_PREPARACION). El cambio de estado es transaccional (BEGIN/COMMIT)
+    y ajusta el stock. emitOrderEvent() arma el evento v2 con crearEvento(), lo
+    valida y lo publica en Kafka (key=pedidoId, header correlationId). Un pedido
+    creado por un Cliente solo lo puede cancelar el mismo dueño y solo en CREADO.
+
+  consumers.js
+    El consumidor local (groupId="local-backend"). Lee pedidos.eventos y hace los
+    EFECTOS LATERALES que en AWS hacian varias Lambdas/SQS:
+      - Agrega reportes (applyReportEvent, idempotente).
+      - Guarda la auditoria (inserta en audit_events).
+      - Crea notificaciones para el cliente.
+      - "Procesos simulados": imprime [email-sim], [preparacion-sim], [boleta-sim]
+        (lo que en AWS eran SES/SQS).
+    Usa la MISMA configuracion de autoCommit que shared/consumidor.js (intervalo
+    2 s y umbral 100).
+
+  reporting.js
+    Agregacion de KPIs sobre SQLite (idempotente por eventId, en una transaccion):
+    ventas por hora, pedidos por estado, lead time por dia y top productos.
+    getSummary() devuelve el resumen para GET /report/summary. Es la version
+    persistente de report/kpis.js.
+
+  package.json
+    Scripts: start / dev -> "node --env-file=.env server.js". Dependencias:
+    express, cors, jose (JWT), kafkajs.
+
+  .env.example
+    PORT=3000, AZURE_TENANT_ID, AZURE_API_AUDIENCE, KAFKA_BROKERS=localhost:9092.
+
+--------------------------------------------------------------------------------
+3.C  Backend/  -> EL BACKEND ORIGINAL EN AWS (el "antes")
+--------------------------------------------------------------------------------
+
+Aclaracion importante: pese a que algunas carpetas se llaman "oxido-*" (oxido =
+Rust en ingles), TODAS estan escritas en Node.js con modulos ESM (.mjs) y usan el
+AWS SDK v3 (@aws-sdk/client-dynamodb, lib-dynamodb, client-sns, client-sqs). No
+hay Cargo.toml, main.rs ni nada de Rust. Tampoco hay plantilla de infraestructura
+(SAM/Serverless/Terraform/CDK): el API Gateway, las tablas DynamoDB, el topic SNS
+y las colas SQS se deducen del codigo y de las variables de entorno.
+
+Patron comun de las Lambdas: reciben el evento del API Gateway, leen los claims
+del autorizador JWT en event.requestContext.authorizer.jwt.claims, enrutan por
+event.routeKey ("METODO /ruta") y responden. Los roles vienen como texto ("[Admin]")
+y getRoles() los normaliza.
+
+Funciones:
+
+  catalog-fn/index.mjs
+    CRUD del catalogo. Usa DynamoDB (Scan, Query por GSI category-index, Put,
+    Update, Delete). TABLE_NAME (por defecto "Catalog"). Rutas GET/POST /catalog y
+    PUT/DELETE /catalog/{id}. productId = "<categoria>-<slug(nombre)>". Escrituras
+    solo para rol Admin.
+
+  me-fn/index.mjs
+    Endpoint de diagnostico de identidad (GET /me). No usa SDK: devuelve el
+    usuario y sus roles del token.
+
+  notifications-fn/index.mjs
+    Bandeja de notificaciones del usuario. DynamoDB (Query por customerId con
+    paginado a 100, Update para marcar leida). NOTIFICATIONS_TABLE (por defecto
+    "Notifications"). Clave: customerId (PK) + notificationId (SK). Rutas
+    GET /notifications y PUT /notifications/{id}/read.
+
+  orders-fn/index.mjs (+ config.mjs)
+    Nucleo del negocio: crear/listar/ver pedidos y cambiar estado con maquina de
+    estados y control de stock. DynamoDB (BatchGet, Get, Put, Query por GSI
+    status-index y customer-index, Scan, TransactWrite) y SNS (Publish).
+    ORDERS_TABLE ("Orders"), CATALOG_TABLE ("Catalog"), TOPIC_ARN (topic
+    "oxido-pedidos-eventos"). Rutas POST/GET /orders, GET /orders/{id},
+    PUT /orders/{id}/status. El stock se descuenta al ACEPTAR y se repone si se
+    cancela desde un estado con stock retenido, todo en una transaccion. Publica
+    el evento en SNS con MessageAttributes.tipo_evento (para el filtro de las
+    suscripciones), de forma "best effort". Precios/nombres siempre del catalogo.
+    Roles: Cliente/Operador crean; Operador/Admin gestionan; un Cliente solo
+    cancela su pedido en CREADO.
+
+  oxido-generar-boleta/index.mjs (+ config.mjs)
+    Consumidor de la cola SQS "oxido-q-boleta" (filtrada: solo PedidoDespachado)
+    que SIMULA generar la boleta. Usa SQS para enviar a la DLQ. DLQ_URL
+    ("oxido-q-boleta-dlq"). Partial batch response (batchItemFailures).
+
+  oxido-notificar-email/index.mjs (+ config.mjs)
+    Consumidor de la cola SQS "oxido-q-email" (SIN filtro: todos los eventos) que
+    SIMULA el envio de correo y ademas escribe la notificacion en DynamoDB para la
+    campanita. DynamoDB (Put con ConditionExpression attribute_not_exists, para
+    idempotencia) y SQS (DLQ). DLQ_URL ("oxido-q-email-dlq"),
+    NOTIFICATIONS_TABLE.
+
+  oxido-preparar-pedido/index.mjs (+ config.mjs)
+    Consumidor de la cola SQS "oxido-q-preparacion" (filtrada: solo PedidoAceptado)
+    que SIMULA el ticket de preparacion/empaque. SQS (DLQ). DLQ_URL
+    ("oxido-q-preparacion-dlq"). Misma mecanica de partial batch response.
+
+  oxido-publicar-evento/index.mjs (+ config.mjs)
+    Publicador SNS SOLO para pruebas manuales del fan-out y la DLQ (en produccion
+    publica orders-fn). TOPIC_ARN. Acepta event.body (API Gateway) o evento
+    directo; requiere orderId y tipoEvento.
+
+  report-fn/index.mjs
+    Endpoint de reporteria/KPIs (solo Admin). DynamoDB (Query con
+    ConsistentRead:true) sobre REPORT_TABLE ("ReportAgg"). Ruta
+    GET /report/summary. Devuelve totals, statusCounts, salesByHour, leadTime,
+    topProducts. OJO: esta Lambda solo LEE ReportAgg; la escritura de esa tabla
+    venia de un stream de DynamoDB (fuera de esta carpeta).
+
+  seed-fn/index.mjs
+    Carga inicial (una vez) de 9 productos en Catalog con DynamoDB (BatchWrite).
+    TABLE_NAME ("Catalog"). Comentario del codigo: "Lambda TEMPORAL... se elimina
+    luego".
+
+Recursos AWS deducidos del codigo:
+  - DynamoDB: Catalog (GSI category-index), Orders (GSI status-index,
+    customer-index), Notifications, ReportAgg.
+  - SNS: topic oxido-pedidos-eventos.
+  - SQS: oxido-q-preparacion, oxido-q-boleta, oxido-q-email y sus DLQ.
+
+Flujo completo (el "antes"):
+  1) El frontend llama a API Gateway (HTTP API) con el token Bearer de Entra ID.
+     El autorizador JWT valida el token y expone los claims; las Lambdas enrutan
+     por event.routeKey.
+  2) Persistencia en DynamoDB (orders-fn usa TransactWrite para estado + stock).
+  3) orders-fn publica en SNS oxido-pedidos-eventos; SNS hace FAN-OUT a las colas:
+       oxido-q-preparacion (filtro PedidoAceptado) -> oxido-preparar-pedido
+       oxido-q-boleta      (filtro PedidoDespachado) -> oxido-generar-boleta
+       oxido-q-email       (sin filtro, todos)       -> oxido-notificar-email
+  4) Cada consumidor SQS decide entre DLQ (no recuperable) o reintento.
+  5) report-fn lee ReportAgg (agregada por un stream de DynamoDB sobre Orders).
+
+  Esto es exactamente lo que el proyecto local reemplaza: API Gateway -> Express;
+  DynamoDB -> SQLite; SNS+SQS -> Kafka; y las Lambdas de efecto lateral (boleta,
+  email, preparacion) -> un solo consumidor de Kafka (local-backend/consumers.js).
+
+--------------------------------------------------------------------------------
+3.D  rust_tiendaa/  -> EL FRONTEND (React + TypeScript + Vite)
+--------------------------------------------------------------------------------
+
+Stack: React 19 + TypeScript + Vite. Autenticacion con @azure/msal-browser y
+@azure/msal-react (Entra ID). NO usa react-router (navega por hash "#/ruta") ni
+axios (usa fetch nativo).
+
+Configuracion y entorno:
+  - package.json: scripts dev/build (tsc -b && vite build)/lint/preview.
+  - vite.config.ts: plugin react() + babel con react-compiler.
+  - .env: VITE_AZURE_CLIENT_ID, VITE_AZURE_TENANT_ID, VITE_AZURE_REDIRECT_URI,
+    VITE_AZURE_API_SCOPE y VITE_API_URL=http://localhost:3000.
+    >>> El frontend apunta al BACKEND LOCAL (local-backend), no a AWS. Toda
+    peticion se arma como `${VITE_API_URL}${path}`.
+
+Nucleo (src/):
+  - main.tsx: crea PublicClientApplication(msalConfig), inicializa MSAL, fija la
+    cuenta activa y monta <MsalProvider><App/></MsalProvider>.
+  - authConfig.ts: msalConfig (clientId/authority/redirectUri desde import.meta.env,
+    cache en localStorage) y loginRequest (scopes = VITE_AZURE_API_SCOPE).
+  - App.tsx: enrutador por hash. Rutas publicas (inicio, login, armas/ropa/
+    herramientas, pedidos) y privadas via renderPrivateRoute(). Maneja carrito,
+    login/logout MSAL y una demo del token (ProtectedData).
+  - useApi.ts: fetchWithToken(): adquiere el token en silencio
+    (acquireTokenSilent) con fallback a acquireTokenRedirect y agrega el header
+    Authorization: Bearer.
+  - useJsonApi.ts: request<T>(path) antepone VITE_API_URL, parsea JSON y lanza
+    Error con data.error; useLoad<T> carga un GET al montar (data/loading/error/
+    reload).
+  - useCatalog.js: carga el catalogo por categoria (GET /catalog?category=,
+    publico) y mapea imageKey a imagenes locales.
+  - useNotifications.ts: polling cada 30 s (GET /notifications y
+    PUT /notifications/{id}/read) con actualizacion optimista.
+  - useRoles.ts: lee los roles del ID token (idTokenClaims.roles); expone
+    roles/has()/primary con prioridad Admin>Operador>Cliente>Auditor. Solo ajusta
+    la UI: la seguridad real la aplica el backend.
+  - privateRoutes.tsx: mapa ruta->roles (dashboard todos; pedidos
+    Admin/Operador/Cliente; gestion-catalogo Admin/Operador; reportes Admin;
+    auditoria Admin/Auditor) y renderPrivateRoute() que envuelve en
+    <PageShell><RoleGuard>.
+  - RoleGuard.tsx / PageShell.tsx: control de acceso por rol y layout comun.
+  - ProtectedData.tsx: boton que llama GET /me con token y muestra el JSON.
+  - StatusBadge.tsx / Charts.tsx (SVG, sin dependencias) / format.ts (money,
+    compact, dateTime, STATUS_LABELS, EVENT_LABELS) / types.ts (Order, Product,
+    ReportSummary, AuditEvent).
+  - CheckoutButton.tsx: POST /orders con { items:[{productId,quantity}] } (el
+    precio lo calcula el servidor); si no hay sesion manda a #/login.
+  - NotificationBell.tsx: campanita con panel, badge 9+ y marcar como leida.
+
+Paginas (src/page/):
+  - Home.jsx, Login.tsx (boton "Continuar con Microsoft").
+  - Armas.jsx / Ropa.jsx / Herramientas.jsx: catalogo por categoria.
+  - Dashboard.tsx: resumen segun el rol primario (Admin -> /report/summary;
+    Operador -> /orders; Cliente -> /orders; Auditor -> /audit).
+  - Pedidos.tsx: lista /orders (staff con filtro ?status=) y cambia estado con
+    PUT /orders/{id}/status.
+  - GestionCatalogo.tsx: CRUD del catalogo y ajuste de stock (canEdit = Admin).
+  - Reportes.tsx: /report/summary con BarChart (ventas por hora, lead time) y
+    HBarChart (estados, top productos).
+  - Auditoria.tsx: /audit con filtros (user, type, from, to, orderId) y timeline.
+
+Componentes de la home (src/home/): BarraSuperior.jsx (marca OXIDO + login/logout
++ campanita), NavegacionSuperior.jsx (menu por rol), Principal.jsx (hero),
+CajaTexto.jsx, TarjetasInfo.jsx, Catalogo.jsx, Footer.jsx.
+
+Endpoints del backend que consume:
+  GET  /catalog?category=        (publico)
+  GET/POST /catalog ; PUT/DELETE /catalog/{id}
+  GET/POST /orders ; PUT /orders/{id}/status
+  GET /notifications ; PUT /notifications/{id}/read
+  GET /report/summary
+  GET /audit
+  GET /me
+  (No usa /health.)
+
+Dato util para la defensa: el frontend no cambio su forma de llamar a la API; solo
+cambio VITE_API_URL, que antes apuntaba a API Gateway y ahora apunta a
+http://localhost:3000. El contrato HTTP (rutas y roles) se mantuvo, lo que confirma
+que la migracion fue de infraestructura, no de negocio.
+
+
+================================================================================
+  4. LOS CUATRO CASOS DE DEMOSTRACION
+================================================================================
+
+Los scripts estan en kafka-local/kafka/demo/ y son autocontenidos: cada uno
+verifica Docker, baja el stack que no corresponde, levanta el suyo, espera a Kafka
+reintentando, corre la demo y limpia. Convenciones CMD: "call npm run ..." (npm es
+un .cmd), esperas con "ping -n N" (no "timeout"), variables con setlocal, cierre
+selectivo con taskkill /FI "WINDOWTITLE eq consumidor-*".
+
+Uso:
+  cd /d C:\Users\Usuario\Desktop\Web\kafka-local\kafka
+  demo\caso1.cmd
+  demo\caso2.cmd
+  demo\caso3.cmd
+  demo\caso4.cmd
+
+--------------------------------------------------------------------------------
+CASO 1 - ESCALABILIDAD  (demo/caso1.cmd [eventos], por defecto 3000)
+--------------------------------------------------------------------------------
+Idea: el LAG baja al sumar consumidores al mismo grupo.
+Stack: broker unico.
+Pasos: arranca 1 consumidor; genera N eventos; mide lag; suma 2 consumidores al
+MISMO grupo; vuelve a medir; muestra las particiones asignadas de cada uno.
+
+Resultado de la corrida de prueba (2000 eventos):
+  1 consumidor   t=0s    lagTotal=1999   miembros=1
+  1 consumidor   t=8s    lagTotal=1736   miembros=1
+  3 consumidores t=20s   lagTotal=639    miembros=3
+  3 consumidores t=32s   lagTotal=0      miembros=3
+  3 consumidores t=44s   lagTotal=0      miembros=3
+  particiones asignadas: [2]  [1]  [0]   <- reparto limpio, una por consumidor
+
+Conceptos que demuestra: consumer group, particiones como unidad de paralelismo,
+rebalanceo, lag = high - confirmado.
+
+--------------------------------------------------------------------------------
+CASO 2 - REPLICACION  (demo/caso2.cmd [broker], por defecto p360-kafka-2)
+--------------------------------------------------------------------------------
+Idea: con RF=3 y min.insync.replicas=2, si cae un broker el cluster sigue.
+Stack: cluster de 3 brokers (p360-kafka-1/2/3), topicos con REPLICATION_FACTOR=3.
+Pasos: foto sana -> "docker stop" de un broker -> foto con el broker caido ->
+"docker start" -> foto recuperada.
+
+Resultado de la corrida de prueba:
+  Sano:        brokers=3  controlador=1
+               p0 lider=2 replicas=[2,3,1] isr=[2,3,1] OK
+               p1 lider=3 replicas=[3,1,2] isr=[3,1,2] OK
+               p2 lider=1 replicas=[1,2,3] isr=[1,2,3] OK
+  Broker 2 ↓:  brokers=2, cambia el lider y la ISR baja -> SUB-REPLICADA (2/3)
+  Broker 2 ↑:  brokers=3, la ISR se recupera (OK)
+
+Conceptos: replication factor, lider/replicas, ISR, min.insync.replicas, acks=all,
+tolerancia a fallos. Nota: el cluster queda arriba; bajarlo con npm run down:cluster.
+
+--------------------------------------------------------------------------------
+CASO 3 - RETENCION  (demo/caso3.cmd [mensajes] [retencionMs] [segmentMs])
+        por defecto 300 / 20000 / 5000
+--------------------------------------------------------------------------------
+Idea: Kafka borra mensajes viejos; high no cambia, low sube y "disponibles" baja.
+Stack: broker unico. Topico de demo: pedidos.demo-retencion (retention.ms y
+segment.ms cortos).
+Pasos: crea el topico con retencion corta, publica en olas, muestra la tabla
+(segundos/low/high/disponibles) y comprueba con un consumidor nuevo que arranca en
+el low actual (no en 0).
+
+Resultado de la corrida de prueba:
+  high=300 fijo, low 0 -> 300, disponibles 300 -> 0.
+  (En esta corrida el borrado fue TOTAL; depende del instante del chequeo de
+   retencion. Tambien es valido un borrado PARCIAL: low sube de a poco.)
+
+Conceptos: retention.ms, segment.ms (Kafka borra SEGMENTOS, no mensajes sueltos),
+low/high watermark, por que un consumidor nuevo no ve lo borrado.
+
+--------------------------------------------------------------------------------
+CASO 4 - TUNING DEL PRODUCTOR  (demo/caso4.cmd [eventos], por defecto 10000)
+--------------------------------------------------------------------------------
+Idea: agrupar en lotes y comprimir acelera muchisimo el envio.
+Stack: broker unico. Topico: pedidos.carga.
+Pasos: publica el mismo volumen con 3 configuraciones y compara msg/s:
+  1) simple: un send por evento.
+  2) lote:   agrupa en lotes de 200.
+  3) gzip:   lotes + compresion gzip.
+
+Resultado de la corrida de prueba (3000 eventos):
+  simple   1163 msg/s   (3000 llamadas a send)
+  lote     6222 msg/s   (15 llamadas)   ~5x mas rapido
+  gzip    24945 msg/s   y ~7,5% del tamano original
+
+Conceptos: batching, compression, llamadas de red como cuello de botella, acks,
+idempotencia (acks=-1). Nota: KafkaJS no tiene linger.ms (se emula); compresion
+disponible sin codecs extra: none y gzip.
+
+--------------------------------------------------------------------------------
+NOTA sobre avisos en consola (son normales)
+--------------------------------------------------------------------------------
+  - "[Producer] Limiting retries for the idempotent producer may invalidate EoS
+    guarantees": viene de shared/kafka.js (retry.retries=8) y solo aplica a
+    productores idempotentes. Inofensivo.
+  - "TimeoutNegativeWarning: -... is a negative number": viene de KafkaJS
+    (requestQueue) al pasar un tiempo negativo a setTimeout; Node lo ajusta a 1ms.
+    Inofensivo. Se podria silenciar con
+    NODE_OPTIONS=--disable-warning=TimeoutNegativeWarning (no se hizo aun).
+  - "KAFKAJS_NO_PARTITIONER_WARNING": aviso del particionador; se silencia con esa
+    variable.
+
+
+================================================================================
+  5. TRAMPAS, PREGUNTAS TIPICAS Y RESPUESTAS CORTAS
+================================================================================
+
+P: Que es Kafka en una frase?
+R: Una plataforma de mensajeria distribuida basada en un log persistente y
+   ordenado por particion; desacopla productores y consumidores.
+
+P: Por que Kafka y no SNS/SQS?
+R: Kafka hace las dos cosas (pub/sub y colas) en un solo sistema, y ademas es
+   persistente (se puede releer/replay), ordena por clave, escala por particiones
+   y da control de replicacion y retencion.
+
+P: Como se garantiza el orden de los eventos de un pedido?
+R: La key del mensaje es pedidoId; Kafka manda la misma key a la misma particion y
+   dentro de una particion el orden es total.
+
+P: Que es el lag?
+R: Cuantos mensajes faltan por procesar = high - offset confirmado. Es un conteo,
+   no un tiempo.
+
+P: Como se evita procesar dos veces el mismo evento?
+R: El consumidor es at-least-once; por eso la idempotencia se maneja por eventId
+   (en report/kpis.js con un Set y en local-backend con la tabla
+   report_processed_events).
+
+P: Que pasa si un evento es invalido o falla siempre?
+R: Se reintenta con backoff (1s, 2s, 4s); si el error es de negocio
+   (reintentable=false) o se agotan los reintentos, va a la DLT del grupo
+   (pedidos.eventos.<grupo>.dlt), con headers que dicen quien fallo y por que.
+
+P: Por que una DLT por consumidor?
+R: Para saber QUE consumidor fallo (el mismo mensaje puede ser valido para uno e
+   invalido para otro). El nombre lleva el groupId.
+
+P: Que pasa si cae un broker?
+R: Si RF=3 y min.insync.replicas=2, otra replica toma el liderazgo y el sistema
+   sigue escribiendo (acks=all); la particion aparece SUB-REPLICADA mientras el
+   broker esta caido y se recupera al volver.
+
+P: Por que bajo segment.ms para ver la retencion?
+R: Kafka borra segmentos COMPLETOS y solo cuando estan cerrados; con el
+   segment.ms por defecto (7 dias) un retention.ms corto no borra nada.
+
+P: Donde esta la "base de datos"?
+R: En SQLite (local-backend/data/app.db), creada por db.js con node:sqlite. No se
+   versiona; se regenera al arrancar.
+
+P: Que sigue siendo externo?
+R: Solo el login (Microsoft Entra ID). Todo lo demas (API, datos, mensajeria) es
+   local.
+
+P: Como se levanta todo?
+R: cd kafka-local/kafka; npm run up; npm run setup; npm run report / audit /
+   producer. Y el backend: cd local-backend; npm start (puerto 3000). Kafka UI en
+   http://localhost:8080.
+
+P: Topic con 3 particiones y 5 consumidores en el mismo grupo: cuantos trabajan?
+R: 3. Cada particion la lee UN solo miembro del grupo, asi que 3 consumidores
+   procesan (uno por particion) y los otros 2 quedan en reserva (idle), listos
+   para asumir si alguien cae. Si fueran 5 GRUPOS distintos, trabajarian los 5.
+   Regla: el paralelismo util maximo de un grupo = numero de particiones.
+
+P: RF=3, acks=all, min.insync.replicas=2: cuantos brokers pueden caer y seguir
+   escribiendo?
+R: 1 broker. Tolera (RF - min.insync.replicas) = 3 - 2 = 1 caida: quedan 2
+   replicas en ISR >= 2 y acks=all alcanza a confirmar. Si cayeran 2, quedaria 1
+   ISR < 2 y las escrituras con acks=all fallan (NotEnoughReplicas). Se puede
+   seguir LEYENDO, pero no escribiendo.
+
+P: El lag crece sin parar: que significa y que 2 soluciones hay?
+R: Significa que la tasa de ENTRADA (produccion) supera la de SALIDA (consumo):
+   el grupo no da abasto y se acumula backlog. Soluciones:
+   (1) ESCALAR el consumo: sumar instancias al mismo grupo (hasta el n de
+       particiones) y/o aumentar particiones; o
+   (2) OPTIMIZAR el consumidor: procesar en lote, bajar PROCESS_DELAY_MS y quitar
+       cuellos de botella (p. ej. una consulta lenta a BD).
+   Extra: tambien ayuda bajar la tasa de produccion o alargar la retencion.
+
+P: Retencion de 7 dias y 1 GB: cual se aplica?
+R: La que se cumpla PRIMERO. Kafka borra un segmento cuando vence retention.ms
+   (7 dias) O cuando el log supera retention.bytes (1 GB). No se elige una: se
+   aplica la condicion que ocurra antes. Ojo: retention.bytes es POR PARTICION.
+
+P: Que efecto tiene subir linger.ms de 0 a 50?
+R: linger.ms es el tiempo que el productor ESPERA para juntar mas mensajes en un
+   lote antes de enviarlo. Subirlo de 0 a 50 ms: mas mensajes por lote -> menos
+   llamadas de red, mas throughput y mejor compresion; a cambio, +latencia (hasta
+   ~50 ms por mensaje). Es el clasico trade-off latencia vs rendimiento.
+   Nota: KafkaJS no expone linger.ms; en bridge/carga.js se emula.
+
+P: Por que un JSON invalido va al DLT y no se reintenta?
+R: Porque es un error NO recuperable: reintentar un JSON malformado fallara igual
+   siempre (no es un fallo transitorio como una BD caida). Reintentarlo solo
+   bloquearia la particion (head-of-line blocking). Por eso el parseo/validacion
+   (shared/consumidor.js) manda directo a la DLT, y los errores de negocio se
+   marcan reintentable=false. La DLT guarda el mensaje + motivo + quien fallo.
+
+P: Quien elige al nuevo lider cuando cae un broker?
+R: El CONTROLADOR del cluster (un broker que actua como controller; en modo
+   ZooKeeper lo designa ZooKeeper, y en KRaft hay un quorum de controllers). Al
+   caer un broker, el controlador elige como nuevo lider a una de las replicas
+   que estan EN ISR de cada particion afectada y actualiza los metadatos. Solo
+   las replicas en ISR pueden ser promovidas a lider.
+
+P: Que debo recordar de memoria para la defensa?
+R: (1) Kafka = log por particiones con key=pedidoId -> orden. (2) Lag = high -
+   confirmado. (3) Mas consumidores en el grupo = mas particiones en paralelo
+   (caso 1). (4) RF=3 + min.insync.replicas=2 + acks=all = tolera 1 broker caido
+   (caso 2). (5) Retencion borra segmentos (caso 3). (6) Lotes + gzip aceleran el
+   productor (caso 4). (7) DLT por consumidor para no perder errores.
+
+================================================================================
+  FIN DEL REPASO
+================================================================================
