@@ -109,43 +109,63 @@ Rellena:
 ## 3-bis. Alternativa: desplegar desde GitHub (sin `scp`)
 
 En vez de subir el proyecto desde tu PC con `sync.ps1`, la EC2 puede clonarlo
-directamente desde GitHub. Así el código no depende de tu IP ni de tu PC.
+desde GitHub. Así el código no depende de tu IP ni de tu PC. **El repo es
+privado**, así que la EC2 necesita una credencial de solo lectura; la más
+limpia es una *deploy key*.
 
-### Repo público
-
-Desde tu PC, sube los commits:
+Primero, desde tu PC sube los commits:
 
 ```powershell
 cd C:\Users\Usuario\Desktop\Web
 git push origin main
 ```
 
-En la EC2 (el `bootstrap-ec2.sh` ya instala `git`):
+### Deploy key (recomendada)
+
+En la EC2 (el `bootstrap-ec2.sh` instala `git`), genera un par de llaves:
 
 ```bash
-cd ~
-git clone https://github.com/funnyname05/Oxido-Local.git oxido
-cd oxido/deploy/aws
-cp .env.prod.example .env.prod
-nano .env.prod
+ssh-keygen -t ed25519 -C "ec2-oxido" -f ~/.ssh/oxido_deploy -N ""
+cat ~/.ssh/oxido_deploy.pub
 ```
 
-### Repo privado
+Copia esa clave pública en GitHub:
+**repo → Settings → Deploy keys → Add deploy key**, sin marcar *Allow write access*.
 
-Opción A, token de solo lectura (fine-grained PAT, permiso **Contents: Read-only**):
+Configura SSH para que `git` la use siempre (y para salir por el 443 si el 22
+estuviera restringido). Así `git pull` funciona sin volver a pasar la llave:
+
+```bash
+cat >> ~/.ssh/config <<'EOF'
+Host github.com
+  HostName ssh.github.com
+  Port 443
+  User git
+  IdentityFile ~/.ssh/oxido_deploy
+  IdentitiesOnly yes
+EOF
+chmod 600 ~/.ssh/config
+
+ssh -T git@github.com     # debe decir: "You've successfully authenticated"
+git clone git@github.com:funnyname05/Oxido-Local.git ~/oxido
+```
+
+### Alternativa: PAT fine-grained
+
+Si prefieres HTTPS, crea un token con acceso solo a `Oxido-Local` y permiso
+**Contents: Read-only**:
 
 ```bash
 git clone https://<TOKEN>@github.com/funnyname05/Oxido-Local.git oxido
 ```
 
-Opción B, deploy key (recomendada para no dejar el token en `.git/config`):
+Queda guardado en `.git/config` y en el historial; si lo usas, bórralo de GitHub
+cuando termines la demo.
+
+### Si algún día pones el repo público
 
 ```bash
-ssh-keygen -t ed25519 -C "ec2-oxido" -f ~/.ssh/oxido_deploy -N ""
-cat ~/.ssh/oxido_deploy.pub
-# En GitHub: repo -> Settings -> Deploy keys -> Add deploy key (sin write access)
-GIT_SSH_COMMAND='ssh -i ~/.ssh/oxido_deploy' \
-  git clone git@github.com:funnyname05/Oxido-Local.git oxido
+git clone https://github.com/funnyname05/Oxido-Local.git oxido
 ```
 
 ### Actualizar después de un cambio
@@ -161,8 +181,7 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build bac
 ```
 
 `.env.prod` está ignorado por git, así que `git pull` nunca lo pisa. `sync.ps1`
-sigue sirviendo como plan B si el repo está privado y no quieres configurar
-credenciales en la EC2.
+sigue sirviendo como plan B si no quieres configurar credenciales en la EC2.
 
 ---
 
