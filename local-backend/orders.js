@@ -1,5 +1,5 @@
 const crypto = require('node:crypto');
-const { db } = require('./db');
+const { query, withTransaction } = require('./db');
 const { publishEvent } = require('./kafka');
 const path = require('path');
 const sharedPath = path.join(__dirname, '..', 'kafka-local', 'kafka', 'shared');
@@ -28,6 +28,18 @@ const MAX_LINES = 20;
 const MAX_QTY = 99;
 
 const hasAny = (roles, ...allowed) => roles.some(r => allowed.includes(r));
+
+// Error de negocio lanzado DENTRO de una transaccion: al lanzarse, withTransaction
+// hace ROLLBACK (deshace, por ejemplo, un descuento de stock a medias) y aqui se
+// traduce a su codigo HTTP.
+class HttpError extends Error {
+  constructor(status, body) {
+    super(body.error);
+    this.name = 'HttpError';
+    this.status = status;
+    this.body = body;
+  }
+}
 
 function mapOrderRow(row) {
   if (!row) return row;
@@ -105,9 +117,8 @@ function register(app, authMiddleware) {
     if (quantities.size > MAX_LINES) return res.status(400).json({ error: `Un pedido admite hasta ${MAX_LINES} productos distintos` });
 
     const ids = [...quantities.keys()];
-    const placeholders = ids.map(()=>'?').join(',');
-    const products = db.prepare(`SELECT * FROM products WHERE productId IN (${placeholders})`).all(...ids);
-    const pmap = new Map(products.map(p=>[p.productId,p]));
+    const products = (await query('SELECT * FROM products WHERE "productId" = ANY($1::text[])', [ids])).rows;
+    const pmap = new Map(products.map(p => [p.productId, p]));
     const items = [];
     for (const [productId, quantity] of quantities) {
       const product = pmap.get(productId);
@@ -123,22 +134,28 @@ function register(app, authMiddleware) {
       customerName: user.name,
       customerEmail: user.email,
       items,
-      total: items.reduce((sum,it)=>sum + it.price*it.quantity, 0),
+      total: items.reduce((sum, it) => sum + it.price * it.quantity, 0),
       status: 'CREADO',
       createdAt: now,
       updatedAt: now,
       history: [historyEntry('CREADO', now, { ...user, ip: req.ip })],
     };
-    db.prepare(`INSERT INTO orders(orderId,customerId,customerName,customerEmail,items,total,status,createdAt,updatedAt,deliveredAt,history)
-      VALUES(@orderId,@customerId,@customerName,@customerEmail,@items,@total,@status,@createdAt,@updatedAt,@deliveredAt,@history)`)
-      .run({ ...order, items: JSON.stringify(order.items), history: JSON.stringify(order.history), deliveredAt: null });
 
-    const stored = mapOrderRow(db.prepare('SELECT * FROM orders WHERE orderId=?').get(order.orderId));
-    await emitOrderEvent(stored, null, { ...user, role: user.role || (roles.includes('Operador')?'Operador':'Cliente') });
+    await query(
+      `INSERT INTO orders
+         ("orderId", "customerId", "customerName", "customerEmail", items, total, status, "createdAt", "updatedAt", "deliveredAt", history)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      [order.orderId, order.customerId, order.customerName, order.customerEmail,
+       JSON.stringify(order.items), order.total, order.status, order.createdAt, order.updatedAt, null,
+       JSON.stringify(order.history)]
+    );
+
+    const stored = mapOrderRow((await query('SELECT * FROM orders WHERE "orderId" = $1', [order.orderId])).rows[0]);
+    await emitOrderEvent(stored, null, { ...user, role: user.role || (roles.includes('Operador') ? 'Operador' : 'Cliente') });
     res.status(201).json(stored);
   });
 
-  app.get('/orders', authMiddleware, (req, res) => {
+  app.get('/orders', authMiddleware, async (req, res) => {
     const user = req.user; const roles = req.roles;
     const isStaff = hasAny(roles, 'Operador', 'Admin');
     let rows;
@@ -146,23 +163,23 @@ function register(app, authMiddleware) {
       const status = req.query.status;
       if (status) {
         if (!STATUSES.includes(status)) return res.status(400).json({ error: `status debe ser uno de: ${STATUSES.join(', ')}` });
-        rows = db.prepare('SELECT * FROM orders WHERE status=? ORDER BY createdAt DESC LIMIT 500').all(status);
+        rows = (await query('SELECT * FROM orders WHERE status = $1 ORDER BY "createdAt" DESC LIMIT 500', [status])).rows;
       } else {
-        rows = db.prepare('SELECT * FROM orders ORDER BY createdAt DESC LIMIT 500').all();
+        rows = (await query('SELECT * FROM orders ORDER BY "createdAt" DESC LIMIT 500')).rows;
       }
     } else if (hasAny(roles, 'Cliente')) {
-      rows = db.prepare('SELECT * FROM orders WHERE customerId=? ORDER BY createdAt DESC LIMIT 500').all(user.id);
+      rows = (await query('SELECT * FROM orders WHERE "customerId" = $1 ORDER BY "createdAt" DESC LIMIT 500', [user.id])).rows;
     } else {
       return res.status(403).json({ error: 'Tu rol no tiene acceso a los pedidos' });
     }
     res.json({ items: rows.map(mapOrderRow) });
   });
 
-  app.get('/orders/:id', authMiddleware, (req, res) => {
+  app.get('/orders/:id', authMiddleware, async (req, res) => {
     const user = req.user; const roles = req.roles;
     const isStaff = hasAny(roles, 'Operador', 'Admin');
-    if (!isStaff && !hasAny(roles,'Cliente')) return res.status(403).json({ error: 'Tu rol no tiene acceso a los pedidos' });
-    const row = db.prepare('SELECT * FROM orders WHERE orderId=?').get(req.params.id);
+    if (!isStaff && !hasAny(roles, 'Cliente')) return res.status(403).json({ error: 'Tu rol no tiene acceso a los pedidos' });
+    const row = (await query('SELECT * FROM orders WHERE "orderId" = $1', [req.params.id])).rows[0];
     if (!row || (!isStaff && row.customerId !== user.id)) return res.status(404).json({ error: 'Pedido no encontrado' });
     res.json(mapOrderRow(row));
   });
@@ -172,54 +189,59 @@ function register(app, authMiddleware) {
     const next = req.body?.status;
     if (!STATUSES.includes(next)) return res.status(400).json({ error: `status debe ser uno de: ${STATUSES.join(', ')}` });
 
-    db.exec('BEGIN');
     let result;
     try {
-      const row = db.prepare('SELECT * FROM orders WHERE orderId=?').get(req.params.id);
-      if (!row) { result = { status:404, body:{error:'Pedido no encontrado'} }; }
-      else {
+      result = await withTransaction(async (c) => {
+        const row = (await c.query('SELECT * FROM orders WHERE "orderId" = $1', [req.params.id])).rows[0];
+        if (!row) throw new HttpError(404, { error: 'Pedido no encontrado' });
+
         const order = mapOrderRow(row);
-        const isStaff = hasAny(roles,'Operador','Admin');
-        const isOwnerCancel = hasAny(roles,'Cliente') && order.customerId===user.id && next==='CANCELADO' && order.status==='CREADO';
+        const isStaff = hasAny(roles, 'Operador', 'Admin');
+        const isOwnerCancel = hasAny(roles, 'Cliente') && order.customerId === user.id && next === 'CANCELADO' && order.status === 'CREADO';
         if (!isStaff && !isOwnerCancel) {
-          if (hasAny(roles,'Cliente') && order.customerId !== user.id) result = { status:404, body:{error:'Pedido no encontrado'} };
-          else result = { status:403, body:{error:'No tienes permiso para realizar este cambio de estado'} };
-        } else if (!TRANSITIONS[order.status].includes(next)) {
-          result = { status:409, body:{error:`No se puede pasar de ${order.status} a ${next}`} };
-        } else {
-          let stockError = null;
-          if (next === 'ACEPTADO') {
-            for (const it of order.items) {
-              const info = db.prepare('UPDATE products SET stock = stock - ? WHERE productId=? AND stock >= ?').run(it.quantity, it.productId, it.quantity);
-              if (info.changes === 0) { stockError = `Stock insuficiente o producto no disponible: "${it.name}"`; break; }
-            }
-          } else if (next === 'CANCELADO' && STOCK_HELD.includes(order.status)) {
-            for (const it of order.items) {
-              const info = db.prepare('UPDATE products SET stock = stock + ? WHERE productId=?').run(it.quantity, it.productId);
-              if (info.changes === 0) { stockError = `El producto "${it.name}" ya no existe en el catálogo`; break; }
-            }
+          if (hasAny(roles, 'Cliente') && order.customerId !== user.id) throw new HttpError(404, { error: 'Pedido no encontrado' });
+          throw new HttpError(403, { error: 'No tienes permiso para realizar este cambio de estado' });
+        }
+        if (!TRANSITIONS[order.status].includes(next)) {
+          throw new HttpError(409, { error: `No se puede pasar de ${order.status} a ${next}` });
+        }
+
+        if (next === 'ACEPTADO') {
+          for (const it of order.items) {
+            const info = await c.query(
+              'UPDATE products SET stock = stock - $1 WHERE "productId" = $2 AND stock >= $1',
+              [it.quantity, it.productId]
+            );
+            if (info.rowCount === 0) throw new HttpError(409, { error: `Stock insuficiente o producto no disponible: "${it.name}"` });
           }
-          if (stockError) {
-            result = { status:409, body:{error: stockError} };
-          } else {
-            const now = new Date().toISOString();
-            const history = [...(order.history||[]), historyEntry(next, now, { ...user, role: user.role || roles[0] })];
-            const deliveredAt = next === 'ENTREGADO' ? now : (order.deliveredAt || null);
-            db.prepare('UPDATE orders SET status=?, updatedAt=?, deliveredAt=?, history=? WHERE orderId=? AND status=?')
-              .run(next, now, deliveredAt, JSON.stringify(history), order.orderId, order.status);
-            const updated = mapOrderRow(db.prepare('SELECT * FROM orders WHERE orderId=?').get(order.orderId));
-            result = { ok:true, previous: order.status, updated, actor: { ...user, role: user.role || (roles.includes('Admin')?'Admin':roles.includes('Operador')?'Operador':'Cliente') } };
+        } else if (next === 'CANCELADO' && STOCK_HELD.includes(order.status)) {
+          for (const it of order.items) {
+            const info = await c.query('UPDATE products SET stock = stock + $1 WHERE "productId" = $2', [it.quantity, it.productId]);
+            if (info.rowCount === 0) throw new HttpError(409, { error: `El producto "${it.name}" ya no existe en el catálogo` });
           }
         }
-      }
-      if (result && result.ok) db.exec('COMMIT'); else db.exec('ROLLBACK');
+
+        const now = new Date().toISOString();
+        const history = [...(order.history || []), historyEntry(next, now, { ...user, role: user.role || roles[0] })];
+        const deliveredAt = next === 'ENTREGADO' ? now : (order.deliveredAt || null);
+        await c.query(
+          'UPDATE orders SET status = $1, "updatedAt" = $2, "deliveredAt" = $3, history = $4 WHERE "orderId" = $5 AND status = $6',
+          [next, now, deliveredAt, JSON.stringify(history), order.orderId, order.status]
+        );
+        const updated = mapOrderRow((await c.query('SELECT * FROM orders WHERE "orderId" = $1', [order.orderId])).rows[0]);
+        return {
+          ok: true,
+          previous: order.status,
+          updated,
+          actor: { ...user, role: user.role || (roles.includes('Admin') ? 'Admin' : roles.includes('Operador') ? 'Operador' : 'Cliente') },
+        };
+      });
     } catch (e) {
-      try { db.exec('ROLLBACK'); } catch {}
+      if (e instanceof HttpError) return res.status(e.status).json(e.body);
       console.error('status change error', e);
       return res.status(500).json({ error: 'Error interno del servidor' });
     }
 
-    if (!result.ok) return res.status(result.status).json(result.body);
     await emitOrderEvent(result.updated, result.previous, result.actor);
     res.json(result.updated);
   });
