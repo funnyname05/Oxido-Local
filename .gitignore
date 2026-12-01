@@ -34,3 +34,8 @@ local-backend/data/*.db-wal
 *.sw?
 
 .rust_tiendaa
+
+# Repos independientes: viven en sus propios remotos y NO forman parte de Oxido-Local.
+# (Antes estaban como gitlinks sin .gitmodules, lo que rompia el clonado.)
+/Backend/
+/rust_tiendaa/
