@@ -18,6 +18,10 @@ yarn-error.log*
 !.env.prod.example
 *.local
 
+# Llaves SSH de despliegue (las crea provision.ps1; nunca versionar)
+deploy/aws/keys/
+*.pem
+
 # Base de datos local (se regenera al iniciar; no versionar)
 local-backend/data/*.db
 local-backend/data/*.db-shm

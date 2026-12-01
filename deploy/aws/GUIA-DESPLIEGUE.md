@@ -49,6 +49,60 @@ viéndose como `http://localhost:3000` desde el navegador.
 
 ---
 
+## 1-bis. Alternativa: provisioning automatizado (AWS CLI)
+
+Si tienes AWS CLI con credenciales válidas, `provision.ps1` crea la key pair,
+el Security Group y la EC2, y `cloud-init` instala Docker, Compose, swap y clona
+el repo en el primer arranque. Reemplaza los pasos 1, 2 y el `git clone` de 3-bis;
+sigues teniendo que crear `.env.prod` en la EC2.
+
+```powershell
+cd C:\Users\Usuario\Desktop\Web
+
+# Credenciales de AWS Academy: Learner Lab -> AWS Details -> pegar en ~/.aws/credentials
+aws sts get-caller-identity --region us-east-1
+
+.\deploy\aws\provision.ps1
+```
+
+Parámetros útiles:
+
+| Parámetro | Default | Uso |
+|---|---|---|
+| `-Region` | `us-east-1` | Región AWS |
+| `-InstanceType` | `t3.medium` | Tipo de instancia |
+| `-KeyName` | `oxido-key` | Nombre del key pair; el `.pem` queda en `deploy/aws/keys/` |
+| `-NoSsh` | off | No abre el puerto 22; exige `-InstanceProfileName` |
+| `-InstanceProfileName` | vacío | IAM instance profile con `AmazonSSMManagedInstanceCore` para SSM |
+| `-AmiId` | vacío | AMI fija; si se omite, usa la última Amazon Linux 2023 x86_64 |
+| `-SshLocation` | tu IP pública/32 | CIDR permitido para SSH |
+| `-VolumeGB` | `30` | Tamaño del disco gp3 |
+
+Ejemplos:
+
+```powershell
+# SSH normal (detecta tu IP pública)
+.\deploy\aws\provision.ps1 -Region us-east-1
+
+# Sin puerto 22, acceso solo por SSM
+.\deploy\aws\provision.ps1 -NoSsh -InstanceProfileName LabInstanceProfile
+```
+
+El script imprime la IP, el comando SSH y los siguientes pasos. `cloud-init` tarda
+~1-2 minutos; compruébalo con:
+
+```bash
+ssh -i deploy/aws/keys/oxido-key.pem ec2-user@IP_PUBLICA
+tail -f /var/log/cloud-init-output.log   # o: cat /var/log/oxido-cloud-init.log
+docker --version && docker compose version
+ls ~/oxido/deploy/aws
+```
+
+Luego continúa en **3-bis** solo para crear `.env.prod` (el repo ya está clonado),
+o salta directo al paso **4**.
+
+---
+
 ## 2. Conectarte y preparar Docker
 
 ```powershell
