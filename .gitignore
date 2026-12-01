@@ -15,6 +15,7 @@ yarn-error.log*
 .env
 .env.*
 !.env.example
+!.env.prod.example
 *.local
 
 # Base de datos local (se regenera al iniciar; no versionar)

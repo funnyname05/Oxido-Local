@@ -1,0 +1,13 @@
+# Contexto de build del backend (deploy/aws/Dockerfile.backend usa la raiz del repo).
+**/node_modules
+**/.git
+**/dist
+**/dist-ssr
+**/.env
+**/.env.*
+local-backend/data
+**/*.log
+
+# Repos independientes que no forman parte del despliegue.
+Backend
+rust_tiendaa

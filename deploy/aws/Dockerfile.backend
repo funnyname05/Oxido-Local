@@ -1,0 +1,27 @@
+# Imagen del backend para la EC2.
+# El contexto de build es la RAIZ del repo porque el backend reutiliza
+# kafka-local/kafka/shared (contratos de eventos y topologia de topicos).
+#
+#   docker build -f deploy/aws/Dockerfile.backend -t oxido-backend .
+FROM node:22-alpine
+
+WORKDIR /app
+
+# Dependencias primero: si no cambia el lockfile, esta capa queda cacheada.
+COPY local-backend/package.json local-backend/package-lock.json ./local-backend/
+RUN cd local-backend && npm ci --omit=dev
+
+# Codigo del backend + contratos compartidos + admin de Kafka (crear topicos).
+COPY local-backend ./local-backend
+COPY kafka-local/kafka/shared ./kafka-local/kafka/shared
+COPY kafka-local/kafka/admin ./kafka-local/kafka/admin
+
+# admin/setup.js vive fuera de local-backend: que resuelva kafkajs desde ahi.
+ENV NODE_PATH=/app/local-backend/node_modules
+
+COPY deploy/aws/entrypoint.sh ./local-backend/entrypoint.sh
+RUN chmod +x ./local-backend/entrypoint.sh
+
+WORKDIR /app/local-backend
+EXPOSE 3000
+CMD ["sh", "entrypoint.sh"]

@@ -1,0 +1,103 @@
+# Despliegue de una sola instancia EC2 (t3.medium, 4 GB).
+# Kafka + ZooKeeper + PostgreSQL + backend, todos en Docker.
+#
+# Solo el backend publica 127.0.0.1:3000 (para el tunel SSH).
+# 5432, 9092 y 8080 NO se publican: el Security Group solo abre el 22.
+#
+#   docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
+name: oxido
+
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: oxido-zookeeper
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      KAFKA_HEAP_OPTS: -Xms128m -Xmx256m
+    volumes:
+      - zk-data:/var/lib/zookeeper/data
+    healthcheck:
+      test: ["CMD-SHELL", "cub zk-ready localhost 2181 10"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: oxido-kafka
+    restart: unless-stopped
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      # Un solo listener interno: el backend corre en la misma red Docker.
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: 10000
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "cub kafka-ready -b localhost:29092 1 20"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  db:
+    image: postgres:16-alpine
+    container_name: oxido-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: pedidos
+      POSTGRES_USER: pedidos
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?define POSTGRES_PASSWORD en .env.prod}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    shm_size: 256mb
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pedidos -d pedidos"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build:
+      context: ../..
+      dockerfile: deploy/aws/Dockerfile.backend
+    container_name: oxido-backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    env_file:
+      - .env.prod
+    environment:
+      # Se arma con la misma contrasena que usa Postgres (no se duplica en .env.prod).
+      DATABASE_URL: postgres://pedidos:${POSTGRES_PASSWORD}@db:5432/pedidos
+      KAFKA_BROKERS: kafka:29092
+    ports:
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://localhost:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+
+volumes:
+  pg-data:
+  kafka-data:
+  zk-data:
