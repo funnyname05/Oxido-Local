@@ -106,6 +106,102 @@ Rellena:
 
 ---
 
+## 3-bis. Alternativa: desplegar desde GitHub (sin `scp`)
+
+En vez de subir el proyecto desde tu PC con `sync.ps1`, la EC2 puede clonarlo
+directamente desde GitHub. Así el código no depende de tu IP ni de tu PC.
+
+### Repo público
+
+Desde tu PC, sube los commits:
+
+```powershell
+cd C:\Users\Usuario\Desktop\Web
+git push origin main
+```
+
+En la EC2 (el `bootstrap-ec2.sh` ya instala `git`):
+
+```bash
+cd ~
+git clone https://github.com/funnyname05/Oxido-Local.git oxido
+cd oxido/deploy/aws
+cp .env.prod.example .env.prod
+nano .env.prod
+```
+
+### Repo privado
+
+Opción A, token de solo lectura (fine-grained PAT, permiso **Contents: Read-only**):
+
+```bash
+git clone https://<TOKEN>@github.com/funnyname05/Oxido-Local.git oxido
+```
+
+Opción B, deploy key (recomendada para no dejar el token en `.git/config`):
+
+```bash
+ssh-keygen -t ed25519 -C "ec2-oxido" -f ~/.ssh/oxido_deploy -N ""
+cat ~/.ssh/oxido_deploy.pub
+# En GitHub: repo -> Settings -> Deploy keys -> Add deploy key (sin write access)
+GIT_SSH_COMMAND='ssh -i ~/.ssh/oxido_deploy' \
+  git clone git@github.com:funnyname05/Oxido-Local.git oxido
+```
+
+### Actualizar después de un cambio
+
+En tu PC: `git push origin main`.
+En la EC2:
+
+```bash
+cd ~/oxido
+git pull
+cd deploy/aws
+docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build backend
+```
+
+`.env.prod` está ignorado por git, así que `git pull` nunca lo pisa. `sync.ps1`
+sigue sirviendo como plan B si el repo está privado y no quieres configurar
+credenciales en la EC2.
+
+---
+
+## 3-ter. Entrar a la EC2 sin abrir el puerto 22 (SSM)
+
+Si no quieres atar el Security Group a tu IP, usa **Session Manager**:
+
+1. Al crear la instancia, asígnale un **IAM instance profile** con la política
+   administrada `AmazonSSMManagedInstanceCore`.
+2. El Security Group puede quedar **sin reglas de entrada** (el agente SSM sale
+   hacia AWS, no necesita puertos abiertos). El agente viene preinstalado en
+   Amazon Linux 2023.
+3. En tu PC necesitas AWS CLI configurado (`aws configure`) con las credenciales
+   de la cuenta/Academy.
+
+Abrir una shell:
+
+```powershell
+aws ssm start-session --target i-0123456789abcdef0 --region us-east-1
+```
+
+Reenviar el puerto 3000 (reemplaza al túnel SSH):
+
+```powershell
+aws ssm start-session `
+  --target i-0123456789abcdef0 `
+  --region us-east-1 `
+  --document-name AWS-StartPortForwardingSession `
+  --parameters '{\"portNumber\":[\"3000\"],\"localPortNumber\":[\"3000\"]}'
+```
+
+Con eso `http://localhost:3000` funciona igual y no hay ningún puerto abierto.
+
+> **Ojo con AWS Academy:** algunos laboratorios no permiten crear roles IAM ni
+> usar SSM. Si te lo bloquea, quédate con SSH 22 restringido a *My IP*; si tu IP
+> cambia, editas la regla del Security Group y listo.
+
+---
+
 ## 4. Levantar el stack
 
 ```bash
@@ -183,11 +279,19 @@ O desde la consola AWS: *Instance state → Stop*. El disco y los datos
 3. Los contenedores arrancan solos (`restart: unless-stopped`).
 4. Repite el paso 5 (túnel).
 
-**Actualizar código**:
+**Actualizar código** (con `scp`):
 
 ```powershell
 .\deploy\aws\sync.ps1 -KeyPath C:\ruta\llave.pem -Server IP_PUBLICA
 ```
+
+**Actualizar código** (si clonaste desde GitHub, ver 3-bis):
+
+```bash
+cd ~/oxido && git pull
+```
+
+Y en ambos casos, reconstruir el backend:
 
 ```bash
 cd ~/oxido/deploy/aws
