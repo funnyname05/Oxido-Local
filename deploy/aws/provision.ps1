@@ -17,20 +17,40 @@ param(
 #   .\provision.ps1
 #   .\provision.ps1 -Region us-east-1 -InstanceType t3.medium
 #   .\provision.ps1 -NoSsh -InstanceProfileName oxido-ssm   # acceso solo por SSM
+#
+# Si PowerShell bloquea el script por la execution policy:
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\provision.ps1
 $ErrorActionPreference = "Stop"
 
 if ($NoSsh -and -not $InstanceProfileName) {
   throw "-NoSsh requiere -InstanceProfileName (rol con AmazonSSMManagedInstanceCore) para poder entrar por SSM."
 }
 
-function Assert-LastExit([string]$msg) {
-  if ($LASTEXITCODE -ne 0) { throw "$msg (exit $LASTEXITCODE)" }
+function AwsRun([string[]]$awsArgs) {
+  # Ejecuta AWS CLI sin que un mensaje en stderr dispare ErrorActionPreference=Stop.
+  # Devuelve @{ Code; Out } para poder consultar el exit code sin excepciones raras.
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $out = & aws @awsArgs 2>$null
+    $code = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prev
+  }
+  return [pscustomobject]@{
+    Code = $code
+    Out  = (($out | Out-String).Trim())
+  }
 }
 
 function AwsText([string[]]$awsArgs) {
-  $out = & aws @awsArgs
-  Assert-LastExit "Fallo: aws $($awsArgs -join ' ')"
-  return ($out | Out-String).Trim()
+  $r = AwsRun $awsArgs
+  if ($r.Code -ne 0) { throw "Fallo: aws $($awsArgs -join ' ')" }
+  return $r.Out
+}
+
+function Invoke-AwsQuiet([string[]]$awsArgs) {
+  return (AwsRun $awsArgs).Code
 }
 
 function ToFileUri([string]$path) {
@@ -38,8 +58,7 @@ function ToFileUri([string]$path) {
 }
 
 # 0. Comprobar credenciales
-& aws sts get-caller-identity --region $Region 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
+if ((Invoke-AwsQuiet @("sts", "get-caller-identity", "--region", $Region)) -ne 0) {
   throw "AWS CLI sin credenciales validas. En AWS Academy: Learner Lab -> AWS Details -> copiar credenciales a ~/.aws/credentials y reintentar."
 }
 
@@ -61,8 +80,7 @@ $keyDir = Join-Path $PSScriptRoot "keys"
 New-Item -ItemType Directory -Force -Path $keyDir | Out-Null
 $keyPath = Join-Path $keyDir "$KeyName.pem"
 
-& aws ec2 describe-key-pairs --region $Region --key-names $KeyName 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
+if ((Invoke-AwsQuiet @("ec2", "describe-key-pairs", "--region", $Region, "--key-names", $KeyName)) -ne 0) {
   $material = AwsText @("ec2", "create-key-pair", "--region", $Region,
     "--key-name", $KeyName, "--query", "KeyMaterial", "--output", "text")
   $material = $material -replace "`r`n", "`n"
@@ -85,18 +103,18 @@ if (-not $vpc -or $vpc -eq "None") {
 
 # 5. Security group (solo SSH; Postgres/Kafka/backend no se exponen)
 $sgName = "$Name-sg"
-$sgId = (& aws ec2 describe-security-groups --region $Region `
-  --filters "Name=group-name,Values=$sgName" "Name=vpc-id,Values=$vpc" `
-  --query "SecurityGroups[0].GroupId" --output text 2>$null | Out-String).Trim()
+$sgId = (AwsRun @("ec2", "describe-security-groups", "--region", $Region,
+    "--filters", "Name=group-name,Values=$sgName", "Name=vpc-id,Values=$vpc",
+    "--query", "SecurityGroups[0].GroupId", "--output", "text")).Out
 if (-not $sgId -or $sgId -eq "None") {
   $sgId = AwsText @("ec2", "create-security-group", "--region", $Region,
     "--group-name", $sgName, "--description", "Acceso SSH a $Name", "--vpc-id", $vpc,
     "--query", "GroupId", "--output", "text")
 }
 if (-not $NoSsh) {
-  & aws ec2 authorize-security-group-ingress --region $Region `
-    --group-id $sgId --protocol tcp --port 22 --cidr $SshLocation 2>$null | Out-Null
   # Si la regla ya existia, AWS devuelve error de duplicado: se ignora a proposito.
+  Invoke-AwsQuiet @("ec2", "authorize-security-group-ingress", "--region", $Region,
+    "--group-id", $sgId, "--protocol", "tcp", "--port", "22", "--cidr", $SshLocation) | Out-Null
 }
 
 # 6. user-data a partir de cloud-init.sh
@@ -133,8 +151,9 @@ $instanceId = AwsText @("ec2", "run-instances", "--region", $Region,
   "--query", "Instances[0].InstanceId", "--output", "text")
 
 Write-Host "Instancia lanzada: $instanceId" -ForegroundColor Green
-& aws ec2 wait instance-running --region $Region --instance-ids $instanceId
-Assert-LastExit "La instancia no llego a running"
+if ((Invoke-AwsQuiet @("ec2", "wait", "instance-running", "--region", $Region, "--instance-ids", $instanceId)) -ne 0) {
+  throw "La instancia no llego a running"
+}
 
 $publicIp = AwsText @("ec2", "describe-instances", "--region", $Region,
   "--instance-ids", $instanceId,

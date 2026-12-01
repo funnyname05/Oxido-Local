@@ -65,6 +65,14 @@ aws sts get-caller-identity --region us-east-1
 .\deploy\aws\provision.ps1
 ```
 
+> Si Windows bloquea el script por la *execution policy*, ejecútalo así:
+>
+> ```powershell
+> powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\aws\provision.ps1
+> ```
+>
+> O habilita solo esta sesión: `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`.
+
 Parámetros útiles:
 
 | Parámetro | Default | Uso |
