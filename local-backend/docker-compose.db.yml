@@ -1,0 +1,38 @@
+# PostgreSQL 16: base de datos del backend (read model / persistencia).
+# Kafka es el write model (eventos) y Postgres la proyeccion consultable.
+#
+#   npm run db:up        -> docker compose -f docker-compose.db.yml up -d --wait
+#   npm run db:migrate   -> crea el esquema en Postgres
+#   npm run db:seed      -> catalogo (9 productos) + estados del reporte
+#   npm run db:down      -> lo baja; los datos quedan en el volumen p360-pgdata
+#
+# El puerto se publica SOLO en 127.0.0.1: no queda expuesto a la red.
+# La contrasena es de desarrollo: en la EC2 se cambia con POSTGRES_PASSWORD
+# (variable de entorno o linea en .env), nunca se hardcodea una real aqui.
+name: p360-db
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: p360-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: pedidos
+      POSTGRES_USER: pedidos
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pedidos}
+      # encoding/locale fijos: el orden de los textos no depende del host
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    ports:
+      - "127.0.0.1:5432:5432"
+    shm_size: 256mb
+    volumes:
+      - p360-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pedidos -d pedidos"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  p360-pgdata:
+    name: p360-pgdata
