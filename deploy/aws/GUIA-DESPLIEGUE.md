@@ -109,9 +109,7 @@ Rellena:
 ## 3-bis. Alternativa: desplegar desde GitHub (sin `scp`)
 
 En vez de subir el proyecto desde tu PC con `sync.ps1`, la EC2 puede clonarlo
-desde GitHub. Así el código no depende de tu IP ni de tu PC. **El repo es
-privado**, así que la EC2 necesita una credencial de solo lectura; la más
-limpia es una *deploy key*.
+desde GitHub. Así el código no depende de tu IP ni de tu PC.
 
 Primero, desde tu PC sube los commits:
 
@@ -120,7 +118,13 @@ cd C:\Users\Usuario\Desktop\Web
 git push origin main
 ```
 
-### Deploy key (recomendada)
+### Repo público (estado actual)
+
+```bash
+git clone https://github.com/funnyname05/Oxido-Local.git oxido
+```
+
+### Si el repo vuelve a ser privado: deploy key
 
 En la EC2 (el `bootstrap-ec2.sh` instala `git`), genera un par de llaves:
 
@@ -150,7 +154,7 @@ ssh -T git@github.com     # debe decir: "You've successfully authenticated"
 git clone git@github.com:funnyname05/Oxido-Local.git ~/oxido
 ```
 
-### Alternativa: PAT fine-grained
+### Alternativa privada: PAT fine-grained
 
 Si prefieres HTTPS, crea un token con acceso solo a `Oxido-Local` y permiso
 **Contents: Read-only**:
@@ -161,12 +165,6 @@ git clone https://<TOKEN>@github.com/funnyname05/Oxido-Local.git oxido
 
 Queda guardado en `.git/config` y en el historial; si lo usas, bórralo de GitHub
 cuando termines la demo.
-
-### Si algún día pones el repo público
-
-```bash
-git clone https://github.com/funnyname05/Oxido-Local.git oxido
-```
 
 ### Actualizar después de un cambio
 
