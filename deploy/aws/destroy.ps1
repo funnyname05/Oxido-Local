@@ -16,23 +16,30 @@ param(
 $ErrorActionPreference = "Stop"
 
 function AwsRun([string[]]$AwsArgs) {
+  # stderr se guarda aparte para poder mostrar el error real si el comando falla.
   $prev = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
+  $errFile = [System.IO.Path]::GetTempFileName()
   try {
-    $out = & aws @AwsArgs 2>$null
+    $out = & aws @AwsArgs 2>$errFile
     $code = $LASTEXITCODE
+    $err = (Get-Content $errFile -Raw -ErrorAction SilentlyContinue)
   } finally {
     $ErrorActionPreference = $prev
+    Remove-Item $errFile -Force -ErrorAction SilentlyContinue
   }
   return [pscustomobject]@{
     Code = $code
     Out  = (($out | Out-String).Trim())
+    Err  = ("$err").Trim()
   }
 }
 
 function AwsText([string[]]$AwsArgs) {
   $r = AwsRun $AwsArgs
-  if ($r.Code -ne 0) { throw "Fallo: aws $($AwsArgs -join ' ')" }
+  if ($r.Code -ne 0) {
+    throw "Fallo: aws $($AwsArgs -join ' ')`n$($r.Err)"
+  }
   return $r.Out
 }
 
@@ -71,7 +78,7 @@ $eips = AwsRun @("ec2", "describe-addresses", "--region", $Region,
   "--filters", "Name=tag:Project,Values=oxido",
   "--query", "Addresses", "--output", "json")
 if ($eips.Code -eq 0 -and $eips.Out -and $eips.Out -ne "[]") {
-  $addrs = @($eips.Out | ConvertFrom-Json)
+  $addrs = $eips.Out | ConvertFrom-Json
   foreach ($a in $addrs) {
     if ($a.AssociationId) {
       Invoke-AwsQuiet @("ec2", "disassociate-address", "--region", $Region,
@@ -104,7 +111,8 @@ if (-not $vpcId -or $vpcId -eq "None") {
     "--filters", "Name=vpc-id,Values=$vpcId", "Name=group-name,Values=oxido-frontend-sg,oxido-backend-sg",
     "--query", "SecurityGroups[].[GroupId,GroupName]", "--output", "json")
   if ($sgJson.Code -eq 0 -and $sgJson.Out) {
-    $sgs = @($sgJson.Out | ConvertFrom-Json)
+    # Ojo: en PowerShell 5.1 ConvertFrom-Json ya devuelve el arreglo completo.
+    $sgs = $sgJson.Out | ConvertFrom-Json
     # El SG del backend tiene una regla que referencia al del frontend:
     # hay que borrar el backend primero o AWS rechaza el borrado por dependencia.
     $sgs = @($sgs | Sort-Object { if ($_[1] -eq "oxido-backend-sg") { 0 } else { 1 } })
@@ -145,7 +153,7 @@ if (-not $vpcId -or $vpcId -eq "None") {
     "--filters", "Name=vpc-id,Values=$vpcId",
     "--query", "RouteTables[].[RouteTableId,Associations[0].Main]", "--output", "json")
   if ($rtOut.Code -eq 0 -and $rtOut.Out) {
-    $rts = @($rtOut.Out | ConvertFrom-Json)
+    $rts = $rtOut.Out | ConvertFrom-Json
     foreach ($rt in $rts) {
       if (-not $rt[1]) {
         if ((Invoke-AwsQuiet @("ec2", "delete-route-table", "--region", $Region,

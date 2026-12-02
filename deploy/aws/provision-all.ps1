@@ -41,23 +41,30 @@ $ErrorActionPreference = "Stop"
 
 function AwsRun([string[]]$AwsArgs) {
   # Ejecuta AWS CLI sin que un mensaje en stderr dispare ErrorActionPreference=Stop.
+  # stderr se guarda aparte para poder mostrar el error real si el comando falla.
   $prev = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
+  $errFile = [System.IO.Path]::GetTempFileName()
   try {
-    $out = & aws @AwsArgs 2>$null
+    $out = & aws @AwsArgs 2>$errFile
     $code = $LASTEXITCODE
+    $err = (Get-Content $errFile -Raw -ErrorAction SilentlyContinue)
   } finally {
     $ErrorActionPreference = $prev
+    Remove-Item $errFile -Force -ErrorAction SilentlyContinue
   }
   return [pscustomobject]@{
     Code = $code
     Out  = (($out | Out-String).Trim())
+    Err  = ("$err").Trim()
   }
 }
 
 function AwsText([string[]]$AwsArgs) {
   $r = AwsRun $AwsArgs
-  if ($r.Code -ne 0) { throw "Fallo: aws $($AwsArgs -join ' ')" }
+  if ($r.Code -ne 0) {
+    throw "Fallo: aws $($AwsArgs -join ' ')`n$($r.Err)"
+  }
   return $r.Out
 }
 
@@ -69,7 +76,7 @@ function Assert-Aws {
   param([string[]]$AwsArgs, [string]$What)
   $r = AwsRun $AwsArgs
   if ($r.Code -ne 0) {
-    throw "$What`n  Comando: aws $($AwsArgs -join ' ')"
+    throw "$What`n  Comando: aws $($AwsArgs -join ' ')`n$($r.Err)"
   }
   return $r.Out
 }
@@ -105,7 +112,9 @@ if (-not $az) {
     "--filters", "Name=instance-type,Values=$BackendInstanceType,$FrontendInstanceType",
     "--query", "InstanceTypeOfferings[].[InstanceType,Location]", "--output", "json")
   if ($offerings.Code -eq 0 -and $offerings.Out) {
-    $pairs = @($offerings.Out | ConvertFrom-Json)
+    # Ojo: en PowerShell 5.1 no envolver en @(...): ConvertFrom-Json ya
+    # devuelve el arreglo completo y @(...) lo dejaria como un solo elemento.
+    $pairs = $offerings.Out | ConvertFrom-Json
     $byAz = @{}
     foreach ($p in $pairs) {
       $type = [string]$p[0]
@@ -298,7 +307,8 @@ function Launch-OxidoEc2 {
     KeyName                  = $KeyName
     SubnetId                 = $SubnetId
     SecurityGroupIds         = @($SgId)
-    AssociatePublicIpAddress = $true
+    # La IP publica la asigna la subred (map-public-ip-on-launch); asi se crea
+    # arriba, no es un parametro valido de run-instances.
     MetadataOptions          = @{ HttpTokens = "required"; HttpEndpoint = "enabled" }
     BlockDeviceMappings      = @(@{
         DeviceName = "/dev/xvda"
