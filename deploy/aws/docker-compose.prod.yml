@@ -20,7 +20,7 @@ services:
     volumes:
       - zk-data:/var/lib/zookeeper/data
     healthcheck:
-      test: ["CMD-SHELL", "cub zk-ready localhost 2181 10"]
+      test: ["CMD-SHELL", "cub zk-ready localhost:2181 10"]
       interval: 10s
       timeout: 5s
       retries: 10
