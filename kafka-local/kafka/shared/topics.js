@@ -7,6 +7,8 @@ const AUDIT_TIMELINE = 'audit.timeline';
 const dltDe = (groupId) => `${PEDIDOS}.${groupId}.dlt`;
 const DLT_REPORT = dltDe('report');
 const DLT_AUDIT = dltDe('audit');
+// Grupo real del backend local (report + audit + notificaciones + simulaciones).
+const DLT_LOCAL = dltDe('local-backend');
 
 const MB = 1024 * 1024;
 
@@ -17,9 +19,10 @@ const TOPICOS = [
   // Poco volumen; se conservan 30 días para investigar los fallos.
   { topic: DLT_REPORT, particiones: 3, retencionDias: 30 },
   { topic: DLT_AUDIT, particiones: 3, retencionDias: 30 },
+  { topic: DLT_LOCAL, particiones: 3, retencionDias: 30 },
   // Historial legible por pedido. compact,delete: conserva el último valor de cada key
   // y además borra por tiempo.
   { topic: AUDIT_TIMELINE, particiones: 3, retencionDias: 30, cleanupPolicy: 'compact,delete' },
 ];
 
-module.exports = { PEDIDOS, AUDIT_TIMELINE, DLT_REPORT, DLT_AUDIT, dltDe, TOPICOS };
+module.exports = { PEDIDOS, AUDIT_TIMELINE, DLT_REPORT, DLT_AUDIT, DLT_LOCAL, dltDe, TOPICOS };

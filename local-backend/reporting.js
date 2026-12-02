@@ -147,13 +147,11 @@ async function applyEventTx(e) {
   });
 }
 
+// Si la transaccion falla, el error se propaga: el consumidor debe poder
+// reintentar y, agotados los intentos, mandar el evento a la DLT. Antes se
+// devolvia false en silencio y el evento se perdia sin dejar rastro.
 async function applyReportEvent(e) {
-  try {
-    return await applyEventTx(e);
-  } catch (err) {
-    console.error('report apply error', err.message);
-    return false;
-  }
+  return applyEventTx(e);
 }
 
 async function getSummary({ hours = 48, days = 14 } = {}) {

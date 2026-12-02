@@ -1,12 +1,9 @@
+const path = require('path');
 const { query } = require('./db');
 const { applyReportEvent } = require('./reporting');
-const path = require('path');
-const sharedPath = path.join(__dirname, '..', 'kafka-local', 'kafka', 'shared');
-const { AUDIT_TIMELINE, PEDIDOS } = require(path.join(sharedPath, 'topics.js'));
-const { Kafka, logLevel } = require('kafkajs');
 
-const brokers = (process.env.KAFKA_BROKERS || 'localhost:9092').split(',').map(s=>s.trim()).filter(Boolean);
-const kafka = new Kafka({ clientId: 'local-consumers', brokers, logLevel: logLevel.NOTHING });
+const sharedPath = path.join(__dirname, '..', 'kafka-local', 'kafka', 'shared');
+const { iniciarConsumidor } = require(path.join(sharedPath, 'consumidor.js'));
 
 const EVENT_TEXT = {
   CREADO: 'fue creado',
@@ -15,14 +12,6 @@ const EVENT_TEXT = {
   DESPACHADO: 'fue despachado',
   ENTREGADO: 'fue entregado',
   CANCELADO: 'fue cancelado',
-};
-const EVENT_TYPE_LABEL = {
-  PEDIDO_CREADO: 'Pedido creado',
-  PEDIDO_ACEPTADO: 'Pedido aceptado',
-  PEDIDO_EN_PREPARACION: 'Pedido en preparación',
-  PEDIDO_DESPACHADO: 'Pedido despachado',
-  PEDIDO_ENTREGADO: 'Pedido entregado',
-  PEDIDO_CANCELADO: 'Pedido cancelado',
 };
 
 // ON CONFLICT DO NOTHING = el antiguo INSERT OR IGNORE de SQLite.
@@ -36,67 +25,65 @@ const INSERT_NOTIFICATION = `INSERT INTO notifications
   VALUES ($1,$2,$3,$4,$5,$6)
   ON CONFLICT ("customerId","notificationId") DO NOTHING`;
 
-function parseEvent(message) {
-  try { return JSON.parse(message.value.toString()); } catch { return null; }
-}
-
 // Efectos locales de UN evento: proyeccion de reportes + auditoria + notificacion.
 // Es idempotente (eventId) y se usa tanto desde Kafka como desde el smoke test.
+//
+// Si algo falla, el error se propaga: iniciarConsumidor reintenta 3 veces con
+// backoff y, si sigue fallando, publica el mensaje original en la DLT del grupo
+// (pedidos.eventos.local-backend.dlt). Antes los catch se tragaban el error, el
+// offset se confirmaba igual y el reporte/auditoria/notificacion se perdia.
 async function handleEvent(e) {
-  if (!e || !e.eventId || !e.pedidoId) return;
+  if (!e || !e.eventId || !e.pedidoId) {
+    const err = new Error('Evento sin eventId o pedidoId');
+    err.reintentable = false; // dato invalido: reintentar no lo arregla -> DLT
+    throw err;
+  }
 
-  // report aggregates (idempotent, transaccional y async)
+  // report aggregates (idempotente, transaccional y async)
   await applyReportEvent(e);
 
+  const order = (await query(
+    'SELECT "customerId","customerEmail","customerName",total FROM orders WHERE "orderId" = $1',
+    [e.pedidoId]
+  )).rows[0];
+
   // audit store
-  try {
-    const actor = e.actor || {};
-    const order = (await query(
-      'SELECT "customerEmail","customerName",total FROM orders WHERE "orderId" = $1',
-      [e.pedidoId]
-    )).rows[0];
-    // best-effort actor email/name: for client use order customer, else use usuarioId
-    const actorEmail = actor.rol === 'CLIENTE' ? (order?.customerEmail || actor.usuarioId || null) : (actor.usuarioId || null);
-    const actorName = actor.rol === 'CLIENTE' ? (order?.customerName || null) : null;
-    await query(INSERT_AUDIT, [
-      e.eventId,
-      e.pedidoId,
-      e.tipo,
-      e.fecha,
-      e.estadoAnterior ?? null,
-      e.estadoNuevo,
-      actorEmail,
-      actorName,
-      actor.rol || null,
-      null,
-      order?.customerEmail || null,
-      order?.customerName || null,
-      order?.total ?? e.total ?? null,
-    ]);
-  } catch (err) { console.error('audit store err', err.message); }
+  const actor = e.actor || {};
+  // best-effort actor email/name: for client use order customer, else use usuarioId
+  const actorEmail = actor.rol === 'CLIENTE' ? (order?.customerEmail || actor.usuarioId || null) : (actor.usuarioId || null);
+  const actorName = actor.rol === 'CLIENTE' ? (order?.customerName || null) : null;
+  await query(INSERT_AUDIT, [
+    e.eventId,
+    e.pedidoId,
+    e.tipo,
+    e.fecha,
+    e.estadoAnterior ?? null,
+    e.estadoNuevo,
+    actorEmail,
+    actorName,
+    actor.rol || null,
+    null,
+    order?.customerEmail || null,
+    order?.customerName || null,
+    order?.total ?? e.total ?? null,
+  ]);
 
   // notifications for all state changes
-  try {
-    const order = (await query(
-      'SELECT "customerId","customerEmail" FROM orders WHERE "orderId" = $1',
-      [e.pedidoId]
-    )).rows[0];
-    const customerId = order?.customerId || e.clienteId;
-    if (customerId) {
-      const shortId = String(e.pedidoId).slice(-8).toUpperCase();
-      const text = EVENT_TEXT[e.estadoNuevo] || `cambió a ${e.estadoNuevo}`;
-      await query(INSERT_NOTIFICATION, [
-        customerId,
-        e.eventId,
-        e.pedidoId,
-        e.estadoNuevo,
-        `Tu pedido #${shortId} ${text}.`,
-        e.fecha,
-      ]);
-    }
-  } catch (err) { console.error('notif err', err.message); }
+  const customerId = order?.customerId || e.clienteId;
+  if (customerId) {
+    const shortId = String(e.pedidoId).slice(-8).toUpperCase();
+    const text = EVENT_TEXT[e.estadoNuevo] || `cambió a ${e.estadoNuevo}`;
+    await query(INSERT_NOTIFICATION, [
+      customerId,
+      e.eventId,
+      e.pedidoId,
+      e.estadoNuevo,
+      `Tu pedido #${shortId} ${text}.`,
+      e.fecha,
+    ]);
+  }
 
-  // simulated processes
+  // simulated processes: igual que las Lambdas oxido-*, que solo imprimian
   const shortId = String(e.pedidoId).slice(-8).toUpperCase();
   console.log(`[email-sim] Pedido #${shortId} ${EVENT_TEXT[e.estadoNuevo] || e.tipo}`);
   if (e.tipo === 'PEDIDO_ACEPTADO') console.log(`[preparacion-sim] Ticket de preparación generado para pedido #${shortId}`);
@@ -104,21 +91,18 @@ async function handleEvent(e) {
 }
 
 async function startConsumers() {
-  // single consumer group per concern? easier: one consumer reading pedidos.eventos doing all local side-effects (report agg, audit store, notifications, simulated processes)
-  const consumer = kafka.consumer({ groupId: process.env.LOCAL_GROUP_ID || 'local-backend' });
-  await consumer.connect();
-  await consumer.subscribe({ topic: PEDIDOS, fromBeginning: true });
-  await consumer.run({
-    // Igual que en shared/consumidor.js: autoCommit* va en run(), no en kafka.consumer().
-    autoCommit: true,
-    autoCommitInterval: Number(process.env.AUTOCOMMIT_MS || 2000),
-    autoCommitThreshold: Number(process.env.AUTOCOMMIT_CADA || 100),
-    eachMessage: async ({ message }) => {
-      await handleEvent(parseEvent(message));
-    }
+  // Mismo groupId de siempre: los offsets ya confirmados se respetan.
+  // El grupo real tambien gana lo que antes solo tenian report/audit:
+  // validacion del contrato, 3 reintentos con backoff y DLT propia.
+  const groupId = process.env.LOCAL_GROUP_ID || 'local-backend';
+  const { consumer, dlt, topicDlt } = await iniciarConsumidor({
+    clientId: 'local-backend',
+    groupId,
+    procesar: handleEvent,
+    senales: false, // el proceso HTTP maneja su propio ciclo de vida
   });
-  console.log('Kafka consumers started (local-backend group)');
-  return consumer;
+  console.log(`Kafka consumers started (group ${groupId}, DLT ${topicDlt})`);
+  return { consumer, dlt };
 }
 
 module.exports = { startConsumers, handleEvent };
