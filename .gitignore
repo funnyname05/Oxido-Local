@@ -16,6 +16,7 @@ yarn-error.log*
 .env.*
 !.env.example
 !.env.prod.example
+!.env.frontend.example
 *.local
 
 # Llaves SSH de despliegue (las crea provision.ps1; nunca versionar)

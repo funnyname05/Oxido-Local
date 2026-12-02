@@ -1,4 +1,4 @@
-# Contexto de build del backend (deploy/aws/Dockerfile.backend usa la raiz del repo).
+# Contexto de build de backend y frontend (ambos usan la raiz del repo).
 **/node_modules
 **/.git
 **/dist
@@ -8,6 +8,10 @@
 local-backend/data
 **/*.log
 
-# Repos independientes que no forman parte del despliegue.
+# Llaves y secretos de despliegue.
+deploy/aws/keys
+**/*.pem
+
+# Repo independiente que no forma parte del despliegue.
+# rust_tiendaa SI se necesita: es el contexto del frontend.
 Backend
-rust_tiendaa

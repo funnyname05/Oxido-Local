@@ -1,8 +1,10 @@
 # Despliegue de una sola instancia EC2 (t3.medium, 4 GB).
 # Kafka + ZooKeeper + PostgreSQL + backend, todos en Docker.
 #
-# Solo el backend publica 127.0.0.1:3000 (para el tunel SSH).
-# 5432, 9092 y 8080 NO se publican: el Security Group solo abre el 22.
+# El backend publica 3000, pero quien puede llegar depende del Security Group:
+#   2 EC2 -> solo el SG del frontend (trafico por IP privada).
+#   1 EC2 -> nadie desde internet (el SG solo abre 22; el tunel usa localhost).
+# 5432, 9092 y 8080 NO se publican.
 #
 #   docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
 name: oxido
@@ -89,7 +91,11 @@ services:
       DATABASE_URL: postgres://pedidos:${POSTGRES_PASSWORD}@db:5432/pedidos
       KAFKA_BROKERS: kafka:29092
     ports:
-      - "127.0.0.1:3000:3000"
+      # En 2 EC2 el frontend llega por la IP privada; el Security Group del
+      # backend solo permite 3000 desde el SG del frontend.
+      # En 1 EC2 el SG solo abre 22, asi que sigue siendo inalcanzable desde
+      # internet (el tunel SSH usa localhost y sigue funcionando).
+      - "3000:3000"
     healthcheck:
       test: ["CMD-SHELL", "node -e \"fetch('http://localhost:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
       interval: 15s

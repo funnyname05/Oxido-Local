@@ -1,0 +1,18 @@
+# SITE_ADDRESS: dominio que resuelve a la Elastic IP del frontend.
+# BACKEND_ORIGIN: IP PRIVADA del backend + :3000 (nunca localhost ni IP publica).
+#
+# Caddy pide el certificado TLS solo (Let's Encrypt) usando el puerto 80.
+{$SITE_ADDRESS} {
+	root * /srv
+
+	# /api/catalog -> http://<backend-privado>:3000/catalog
+	handle_path /api/* {
+		reverse_proxy {$BACKEND_ORIGIN}
+	}
+
+	# SPA: cualquier ruta que no sea un archivo vuelve a index.html.
+	handle {
+		try_files {path} /index.html
+		file_server
+	}
+}

@@ -1,0 +1,36 @@
+# Frontend en su propia EC2: build de Vite + Caddy con HTTPS automatico.
+#
+#   cd ~/oxido/deploy/aws/frontend
+#   docker compose --env-file .env.frontend -f docker-compose.frontend.yml up -d --build
+#
+# .env.frontend lo genera provision-all.ps1 (o copialo de .env.frontend.example).
+name: oxido-frontend
+
+services:
+  frontend:
+    build:
+      context: ../../..
+      dockerfile: deploy/aws/frontend/Dockerfile
+      args:
+        VITE_AZURE_CLIENT_ID: ${VITE_AZURE_CLIENT_ID:?falta VITE_AZURE_CLIENT_ID en .env.frontend}
+        VITE_AZURE_TENANT_ID: ${VITE_AZURE_TENANT_ID:?falta VITE_AZURE_TENANT_ID en .env.frontend}
+        VITE_AZURE_REDIRECT_URI: ${VITE_AZURE_REDIRECT_URI:?falta VITE_AZURE_REDIRECT_URI en .env.frontend}
+        VITE_AZURE_API_SCOPE: ${VITE_AZURE_API_SCOPE:?falta VITE_AZURE_API_SCOPE en .env.frontend}
+        VITE_API_URL: /api
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?falta SITE_ADDRESS en .env.frontend}
+      BACKEND_ORIGIN: ${BACKEND_ORIGIN:?falta BACKEND_ORIGIN en .env.frontend}
+    ports:
+      # 80 es necesario para el desafio HTTP-01 de Let's Encrypt y para el
+      # redirect a HTTPS. El Security Group del frontend los abre a internet.
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:
