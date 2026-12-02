@@ -192,7 +192,11 @@ function register(app, authMiddleware) {
     let result;
     try {
       result = await withTransaction(async (c) => {
-        const row = (await c.query('SELECT * FROM orders WHERE "orderId" = $1', [req.params.id])).rows[0];
+        // FOR UPDATE bloquea la fila hasta el COMMIT. Dos cambios de estado
+        // concurrentes sobre el mismo pedido se serializan: el segundo espera y
+        // vuelve a leer el estado ya actualizado, en vez de partir de uno viejo
+        // y descontar el stock dos veces.
+        const row = (await c.query('SELECT * FROM orders WHERE "orderId" = $1 FOR UPDATE', [req.params.id])).rows[0];
         if (!row) throw new HttpError(404, { error: 'Pedido no encontrado' });
 
         const order = mapOrderRow(row);
@@ -224,10 +228,15 @@ function register(app, authMiddleware) {
         const now = new Date().toISOString();
         const history = [...(order.history || []), historyEntry(next, now, { ...user, role: user.role || roles[0] })];
         const deliveredAt = next === 'ENTREGADO' ? now : (order.deliveredAt || null);
-        await c.query(
+        const upd = await c.query(
           'UPDATE orders SET status = $1, "updatedAt" = $2, "deliveredAt" = $3, history = $4 WHERE "orderId" = $5 AND status = $6',
           [next, now, deliveredAt, JSON.stringify(history), order.orderId, order.status]
         );
+        // Defensa extra ademas del FOR UPDATE: si otro proceso cambio el estado,
+        // no se confirma nada (withTransaction hace ROLLBACK del stock incluido).
+        if (upd.rowCount === 0) {
+          throw new HttpError(409, { error: 'El pedido cambió de estado mientras lo editabas. Recarga la lista.' });
+        }
         const updated = mapOrderRow((await c.query('SELECT * FROM orders WHERE "orderId" = $1', [order.orderId])).rows[0]);
         return {
           ok: true,
